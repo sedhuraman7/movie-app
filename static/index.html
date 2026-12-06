@@ -98,6 +98,10 @@
           <span>Voice &amp; Private DM</span>
         </div>
       </div>
+
+      <div class="creator-credit">
+        This app is powered by <strong>Sedhuraman</strong>
+      </div>
     </section>
   </main>
 
@@ -242,6 +246,16 @@
               Tap to Sync &amp; Enable Audio
             </button>
           </div>
+
+          <!-- Floating Fullscreen HUD (Visible inside Fullscreen / Expanded Theater) -->
+          <div id="fullscreenHud" class="fullscreen-hud">
+            <button type="button" id="fsFitCycleBtn" class="btn btn-sm btn-secondary" title="Change Screen Fit">
+              Fit: Original
+            </button>
+            <button type="button" id="fsExitBtn" class="btn btn-sm btn-danger" title="Exit Fullscreen">
+              Exit Full
+            </button>
+          </div>
         </div>
 
         <!-- Stage Control Bar -->
@@ -259,6 +273,20 @@
             </button>
             <button type="button" id="changeSourceBtn" class="btn btn-secondary btn-sm" title="Change video source or subtitles">
               Source
+            </button>
+            <select id="screenFitSelect" class="toolbar-select" aria-label="Screen Aspect Fit" title="Adjust Screen Fit (Remove Black Bars)">
+              <option value="contain" selected>Screen: Fit</option>
+              <option value="cover">Screen: Fill (No Bars)</option>
+              <option value="fill">Screen: Stretch</option>
+            </select>
+            <select id="viewerQualitySelect" class="toolbar-select" aria-label="Playback Quality" title="Adjust Stream Quality">
+              <option value="high">Quality: 1080p</option>
+              <option value="hd" selected>Quality: 720p HD</option>
+              <option value="sd">Quality: 480p</option>
+              <option value="saver">Quality: 360p Saver</option>
+            </select>
+            <button type="button" id="fullscreenBtn" class="btn btn-secondary btn-sm" title="Theater Fullscreen (with custom Fit/Fill)">
+              Fullscreen
             </button>
             <button type="button" id="stopStreamBtn" class="btn btn-danger btn-sm hidden">
               Stop Stream
@@ -278,6 +306,7 @@
         <!-- Status Bar -->
         <div id="syncBanner" class="sync-banner">
           <span id="syncBannerText">Mode: Local Sync • Ready to select media</span>
+          <span class="powered-by-inline">This app is powered by <strong>Sedhuraman</strong></span>
         </div>
       </section>
 
@@ -411,6 +440,31 @@
           Save &amp; Reconnect Voice
         </button>
       </div>
+      <div class="creator-credit-dialog">
+        CineSync • This app is powered by <strong>Sedhuraman</strong>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- WELCOME POPUP -->
+  <dialog id="welcomeDialog" class="settings-dialog welcome-dialog">
+    <div class="welcome-hero">
+      <div class="welcome-badge">Welcome to CineSync</div>
+      <h2 id="welcomeTitle">Welcome!</h2>
+      <p id="welcomeSubtitle" class="welcome-sub">
+        Enjoy synchronized HD movies, live voice chat, and private friend messaging together.
+      </p>
+      <div class="welcome-highlights">
+        <span>Screen Fit &amp; Fullscreen</span>
+        <span>Viewer Quality Control</span>
+        <span>Voice &amp; Private DM</span>
+      </div>
+      <div class="welcome-powered">
+        This app is powered by <strong>Sedhuraman</strong>
+      </div>
+      <button type="button" id="welcomeStartBtn" class="btn btn-primary btn-lg">
+        Start Watching
+      </button>
     </div>
   </dialog>
 

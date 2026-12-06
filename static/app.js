@@ -64,6 +64,11 @@ const els = {
   deafenBtn: document.getElementById("deafenBtn"),
   resyncBtn: document.getElementById("resyncBtn"),
   changeSourceBtn: document.getElementById("changeSourceBtn"),
+  screenFitSelect: document.getElementById("screenFitSelect"),
+  viewerQualitySelect: document.getElementById("viewerQualitySelect"),
+  fullscreenBtn: document.getElementById("fullscreenBtn"),
+  fsFitCycleBtn: document.getElementById("fsFitCycleBtn"),
+  fsExitBtn: document.getElementById("fsExitBtn"),
   stopStreamBtn: document.getElementById("stopStreamBtn"),
   reactionBtns: Array.from(document.querySelectorAll(".react-btn")),
   syncBannerText: document.getElementById("syncBannerText"),
@@ -112,6 +117,11 @@ const els = {
   publicShareInput: document.getElementById("publicShareInput"),
   copyPublicLinkBtn: document.getElementById("copyPublicLinkBtn"),
   publicShareNote: document.getElementById("publicShareNote"),
+
+  welcomeDialog: document.getElementById("welcomeDialog"),
+  welcomeTitle: document.getElementById("welcomeTitle"),
+  welcomeSubtitle: document.getElementById("welcomeSubtitle"),
+  welcomeStartBtn: document.getElementById("welcomeStartBtn"),
 
   toastContainer: document.getElementById("toastContainer"),
   remoteAudioPool: document.getElementById("remoteAudioPool"),
@@ -529,6 +539,16 @@ async function enterRoom(roomId, name) {
   await Promise.all([fetchIceServers(), fetchServerCapabilities()]);
   connectWebSocket();
   startSpeakingMonitor();
+  showWelcomePopup(name, roomId);
+}
+
+function showWelcomePopup(name, roomId) {
+  if (!els.welcomeDialog) return;
+  els.welcomeTitle.textContent = `Welcome, ${name}!`;
+  els.welcomeSubtitle.textContent = `Room "${roomId}" is ready. Adjust Screen Fit or Stream Quality anytime from the theater bar.`;
+  if (!els.welcomeDialog.open) {
+    els.welcomeDialog.showModal();
+  }
 }
 
 async function fetchServerCapabilities() {
@@ -1890,6 +1910,31 @@ async function handleStreamSignal(fromPeerId, signalType, data) {
     return;
   }
 
+  if (signalType === "set-quality") {
+    if (!isHost()) return;
+    const pc = state.streamPeers.get(fromPeerId);
+    if (!pc || !data) return;
+    for (const sender of pc.getSenders()) {
+      if (sender.track && sender.track.kind === "video") {
+        try {
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) {
+            params.encodings = [{}];
+          }
+          if (data.maxBitrate) params.encodings[0].maxBitrate = Number(data.maxBitrate);
+          if (data.scaleResolutionDownBy) {
+            params.encodings[0].scaleResolutionDownBy = Number(data.scaleResolutionDownBy);
+          }
+          params.degradationPreference = "balanced";
+          await sender.setParameters(params);
+        } catch {
+          // Ignore if browser rejects parameter update
+        }
+      }
+    }
+    return;
+  }
+
   if (signalType === "offer") {
     closeStreamConnection(fromPeerId);
     const pc = new RTCPeerConnection({ iceServers: state.iceServers });
@@ -1959,6 +2004,8 @@ async function handleStreamSignal(fromPeerId, signalType, data) {
       signalType: "answer",
       data: pc.localDescription,
     });
+    // Apply viewer's chosen quality preset right after connecting
+    setTimeout(() => applyViewerQualitySelection(true), 500);
     return;
   }
 
@@ -2598,5 +2645,150 @@ function setupPwaInstall() {
   });
 }
 
+// ---------------- Screen Fit, Fullscreen & Viewer Quality Controls ----------------
+
+const QUALITY_PRESETS = {
+  high: { maxBitrate: 4000000, scaleResolutionDownBy: 1.0, label: "1080p High" },
+  hd: { maxBitrate: 2000000, scaleResolutionDownBy: 1.0, label: "720p HD" },
+  sd: { maxBitrate: 950000, scaleResolutionDownBy: 1.5, label: "480p SD" },
+  saver: { maxBitrate: 450000, scaleResolutionDownBy: 2.0, label: "360p Saver" },
+};
+
+const FIT_MODES = ["contain", "cover", "fill"];
+const FIT_LABELS = {
+  contain: "Fit: Original",
+  cover: "Fit: Fill",
+  fill: "Fit: Stretch",
+};
+
+function applyScreenFitMode(mode) {
+  const safeMode = FIT_MODES.includes(mode) ? mode : "contain";
+  els.moviePlayer.classList.remove("fit-contain", "fit-cover", "fit-fill");
+  els.moviePlayer.classList.add(`fit-${safeMode}`);
+  if (els.screenFitSelect) els.screenFitSelect.value = safeMode;
+  if (els.fsFitCycleBtn) els.fsFitCycleBtn.textContent = FIT_LABELS[safeMode];
+  localStorage.setItem("cinesync_screen_fit", safeMode);
+}
+
+function cycleScreenFitMode() {
+  const current = localStorage.getItem("cinesync_screen_fit") || "contain";
+  const next = FIT_MODES[(FIT_MODES.indexOf(current) + 1) % FIT_MODES.length];
+  applyScreenFitMode(next);
+  showToast(FIT_LABELS[next]);
+}
+
+async function enterTheaterFullscreen() {
+  const container = els.playerContainer;
+  if (document.fullscreenElement || container.classList.contains("pseudo-fullscreen")) {
+    exitTheaterFullscreen();
+    return;
+  }
+  const reqFs =
+    container.requestFullscreen ||
+    container.webkitRequestFullscreen ||
+    container.mozRequestFullScreen;
+  if (typeof reqFs === "function") {
+    try {
+      await reqFs.call(container);
+      return;
+    } catch {
+      // Fall back to CSS full-viewport mode (e.g. iOS Safari)
+    }
+  }
+  container.classList.add("pseudo-fullscreen");
+}
+
+function exitTheaterFullscreen() {
+  els.playerContainer.classList.remove("pseudo-fullscreen");
+  const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+  if (document.fullscreenElement && typeof exitFs === "function") {
+    exitFs.call(document).catch(() => {});
+  }
+}
+
+async function applyViewerQualitySelection(silent = false) {
+  const key = els.viewerQualitySelect ? els.viewerQualitySelect.value : "hd";
+  const preset = QUALITY_PRESETS[key] || QUALITY_PRESETS.hd;
+
+  if (state.mode !== "stream") {
+    if (!silent) {
+      showToast("In Local Sync / Direct Stream, playback uses original file quality");
+    }
+    return;
+  }
+
+  if (isHost()) {
+    // Host updates active stream senders (and syncs host quality dropdown)
+    if (els.streamQualitySelect && (key === "high" || key === "hd" || key === "saver")) {
+      els.streamQualitySelect.value = String(preset.maxBitrate);
+    }
+    for (const pc of state.streamPeers.values()) {
+      for (const sender of pc.getSenders()) {
+        if (sender.track && sender.track.kind === "video") {
+          try {
+            const params = sender.getParameters();
+            if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+            params.encodings[0].maxBitrate = preset.maxBitrate;
+            params.encodings[0].scaleResolutionDownBy = preset.scaleResolutionDownBy;
+            await sender.setParameters(params);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    if (!silent) showToast(`Stream quality set to ${preset.label}`);
+    return;
+  }
+
+  if (!state.hostId || !state.streamActive) {
+    if (!silent) showToast(`Quality preference saved: ${preset.label}`);
+    return;
+  }
+
+  sendWs({
+    type: "rtc-signal",
+    targetPeerId: state.hostId,
+    channel: "stream",
+    signalType: "set-quality",
+    data: preset,
+  });
+  if (!silent) showToast(`Requested stream quality: ${preset.label}`);
+}
+
+if (els.screenFitSelect) {
+  els.screenFitSelect.addEventListener("change", () => {
+    applyScreenFitMode(els.screenFitSelect.value);
+  });
+}
+if (els.fsFitCycleBtn) {
+  els.fsFitCycleBtn.addEventListener("click", cycleScreenFitMode);
+}
+if (els.fullscreenBtn) {
+  els.fullscreenBtn.addEventListener("click", enterTheaterFullscreen);
+}
+if (els.fsExitBtn) {
+  els.fsExitBtn.addEventListener("click", exitTheaterFullscreen);
+}
+if (els.viewerQualitySelect) {
+  els.viewerQualitySelect.addEventListener("change", () => applyViewerQualitySelection(false));
+}
+
+if (els.welcomeStartBtn && els.welcomeDialog) {
+  const closeWelcome = () => {
+    els.welcomeDialog.close();
+    ensureAudioContext();
+    for (const entry of state.voicePeers.values()) {
+      entry.audioEl.play().catch(() => {});
+    }
+  };
+  els.welcomeStartBtn.addEventListener("click", closeWelcome);
+  els.welcomeDialog.addEventListener("click", (e) => {
+    if (e.target === els.welcomeDialog) closeWelcome();
+  });
+}
+
+applyScreenFitMode(localStorage.getItem("cinesync_screen_fit") || "contain");
 setupPwaInstall();
 loadSavedPreferences();
+showToast("Welcome to CineSync — Powered by Sedhuraman");
