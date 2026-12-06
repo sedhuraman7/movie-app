@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#08090d" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>CineSync — Private Cinema &amp; Watch Party</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- LOBBY SCREEN -->
+  <main id="lobbyView" class="lobby-container">
+    <section class="lobby-card" aria-labelledby="appTitle">
+      <div class="brand-row">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="6 3 20 12 6 21 6 3" fill="currentColor" stroke="none"></polygon>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1 id="appTitle">CineSync</h1>
+            <span class="studio-badge">Watch Party</span>
+          </div>
+          <p class="subtitle">Synchronized HD playback, live voice, and private chat across devices</p>
+        </div>
+      </div>
+
+      <form id="joinForm" class="lobby-form">
+        <div class="field-group">
+          <label for="displayNameInput">Display Name</label>
+          <input
+            id="displayNameInput"
+            type="text"
+            maxlength="24"
+            required
+            autocomplete="nickname"
+            placeholder="Enter your name"
+          />
+        </div>
+
+        <div class="field-group">
+          <label for="roomIdInput">Room Code</label>
+          <div class="input-with-btn">
+            <input
+              id="roomIdInput"
+              type="text"
+              maxlength="40"
+              pattern="[a-zA-Z0-9_-]{2,40}"
+              required
+              placeholder="e.g. friday-night"
+            />
+            <button type="button" id="randomRoomBtn" class="btn btn-secondary">
+              Generate
+            </button>
+          </div>
+          <p id="roomStatusHint" class="hint-text">Enter an existing room code or generate a new one.</p>
+        </div>
+
+        <details class="advanced-details">
+          <summary>Custom Server Endpoint</summary>
+          <div class="field-group" style="margin-top: 0.65rem;">
+            <label for="serverUrlInput">Backend URL (Optional)</label>
+            <input
+              id="serverUrlInput"
+              type="url"
+              placeholder="https://your-server.onrender.com"
+            />
+          </div>
+        </details>
+
+        <button type="submit" id="joinRoomBtn" class="btn btn-primary btn-lg">
+          Enter Theater
+        </button>
+
+        <button type="button" id="installAppBtn" class="btn btn-secondary btn-install hidden">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Install App (Phone &amp; Desktop)
+        </button>
+      </form>
+
+      <div class="lobby-footer">
+        <div class="capability-item">
+          <span class="cap-dot"></span>
+          <span>Lossless Local Sync</span>
+        </div>
+        <div class="capability-item">
+          <span class="cap-dot"></span>
+          <span>Direct HD Streaming</span>
+        </div>
+        <div class="capability-item">
+          <span class="cap-dot"></span>
+          <span>Voice &amp; Private DM</span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- CINEMA ROOM SCREEN -->
+  <div id="roomView" class="room-shell hidden">
+    <!-- Top Navigation Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="mini-brand">
+          <span class="mini-logo" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+          </span>
+          <span class="brand-wordmark">CineSync</span>
+        </div>
+        <div class="room-badge">
+          <span class="room-label">Room</span>
+          <strong id="roomCodeDisplay">---</strong>
+        </div>
+        <button type="button" id="copyInviteBtn" class="btn btn-sm btn-secondary" title="Copy Room Invite Link">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          Invite
+        </button>
+      </div>
+
+      <div class="topbar-center" role="group" aria-label="Playback Mode">
+        <button type="button" class="mode-btn active" data-mode="sync" title="Everyone plays their own local file in full original quality">
+          Local Sync
+        </button>
+        <button type="button" class="mode-btn" data-mode="stream" title="Host streams video live to participants">
+          Live Stream
+        </button>
+        <button type="button" class="mode-btn" data-mode="url" title="Sync playback from a direct video URL">
+          Video URL
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <span id="connStatusPill" class="status-pill offline" title="Server Latency">
+          <span class="dot"></span>
+          <span id="connStatusText">Connecting</span>
+        </span>
+        <button type="button" id="openSettingsBtn" class="btn btn-sm btn-icon" aria-label="Room Settings" title="Settings">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+        <button type="button" id="leaveRoomBtn" class="btn btn-sm btn-danger" title="Leave Theater">
+          Leave
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Theater Grid -->
+    <div class="theater-grid">
+      <!-- Video Stage -->
+      <section class="stage-column">
+        <div id="playerContainer" class="player-wrapper">
+          <video id="moviePlayer" playsinline webkit-playsinline autoplay controls preload="metadata"></video>
+
+          <!-- Floating Reactions Overlay -->
+          <div id="reactionsLayer" class="reactions-layer" aria-hidden="true"></div>
+
+          <!-- Setup Overlay -->
+          <div id="videoSetupOverlay" class="video-overlay">
+            <div class="overlay-card" id="dropZoneCard">
+              <div id="videoErrorBox" class="video-error-box hidden" role="alert"></div>
+
+              <div id="setupSyncPanel">
+                <div class="overlay-kicker">Lossless Playback</div>
+                <h2>Local File Sync</h2>
+                <p class="overlay-desc">
+                  Each viewer loads their local copy for full original 1080p/4K quality. Playback stays synchronized in real time.
+                </p>
+                <div id="hostFileHint" class="host-file-hint hidden"></div>
+                <div class="overlay-actions">
+                  <button type="button" id="chooseLocalVideoBtn" class="btn btn-primary">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                    Select Movie File
+                  </button>
+                  <input id="localVideoInput" class="visually-hidden" type="file" accept="video/*,.mkv,.mp4,.webm,.mov,.m4v" />
+
+                  <button type="button" id="chooseSubtitleBtn" class="btn btn-secondary">
+                    Subtitles (.srt / .vtt)
+                  </button>
+                  <input id="subtitleInput" class="visually-hidden" type="file" accept=".srt,.vtt" />
+                </div>
+                <p class="tiny-note">Drag and drop a local MP4/WebM file onto the player, or browse your folders.</p>
+              </div>
+
+              <div id="setupStreamPanel" class="hidden">
+                <div class="overlay-kicker">Broadcast Mode</div>
+                <h2>Live Stream from Host</h2>
+                <div id="hostStreamControls">
+                  <p class="overlay-desc">
+                    Stream directly from your device so friends can watch immediately without downloading the file.
+                  </p>
+                  <div class="stream-quality-row">
+                    <label for="streamQualitySelect">P2P Bitrate</label>
+                    <select id="streamQualitySelect">
+                      <option value="4000000">1080p High (4 Mbps)</option>
+                      <option value="2000000" selected>720p Balanced (2 Mbps)</option>
+                      <option value="900000">Data Saver (900 Kbps)</option>
+                    </select>
+                  </div>
+                  <div class="overlay-actions">
+                    <button type="button" id="directPcStreamBtn" class="btn btn-primary hidden">
+                      Direct HD Stream (Recommended)
+                    </button>
+                    <button type="button" id="chooseStreamFileBtn" class="btn btn-secondary">
+                      P2P Stream File
+                    </button>
+                    <input id="streamFileInput" class="visually-hidden" type="file" accept="video/*,.mp4,.webm,.mov,.mkv,.m4v" />
+                    <button type="button" id="shareScreenBtn" class="btn btn-secondary">
+                      Share Screen / Tab
+                    </button>
+                  </div>
+                  <p class="tiny-note">Direct HD Stream works seamlessly on iPhone, Android, and desktop. Use Share Screen for MKV files via VLC.</p>
+                </div>
+                <div id="guestStreamWait" class="hidden">
+                  <p class="overlay-desc" id="guestStreamStatusText">
+                    Waiting for the host to start streaming...
+                  </p>
+                </div>
+              </div>
+
+              <div id="setupUrlPanel" class="hidden">
+                <div class="overlay-kicker">Remote Source</div>
+                <h2>Direct Video URL</h2>
+                <p class="overlay-desc">
+                  Paste a direct MP4 or WebM video URL to synchronize playback for everyone in the room.
+                </p>
+                <div id="hostUrlControls" class="url-input-row">
+                  <input id="directUrlInput" type="url" placeholder="https://example.com/movie.mp4" />
+                  <button type="button" id="loadUrlBtn" class="btn btn-primary">Load</button>
+                </div>
+                <p id="guestUrlWait" class="overlay-desc hidden">Waiting for the host to load a video URL...</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Autoplay Unlock Overlay -->
+          <div id="autoplayOverlay" class="autoplay-overlay hidden">
+            <button type="button" id="unlockPlaybackBtn" class="btn btn-primary btn-lg">
+              Tap to Sync &amp; Enable Audio
+            </button>
+          </div>
+        </div>
+
+        <!-- Stage Control Bar -->
+        <div class="stage-toolbar">
+          <div class="voice-controls">
+            <button type="button" id="micToggleBtn" class="btn btn-voice muted">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+              <span id="micBtnLabel">Mic Off</span>
+            </button>
+            <button type="button" id="deafenBtn" class="btn btn-secondary btn-sm" title="Toggle incoming friend audio">
+              Audio On
+            </button>
+            <button type="button" id="resyncBtn" class="btn btn-secondary btn-sm" title="Resynchronize with host">
+              Sync
+            </button>
+            <button type="button" id="changeSourceBtn" class="btn btn-secondary btn-sm" title="Change video source or subtitles">
+              Source
+            </button>
+            <button type="button" id="stopStreamBtn" class="btn btn-danger btn-sm hidden">
+              Stop Stream
+            </button>
+          </div>
+
+          <div class="reaction-bar" aria-label="Quick Reactions">
+            <button type="button" class="react-btn" data-emoji="😂" title="Laugh">😂</button>
+            <button type="button" class="react-btn" data-emoji="🔥" title="Fire">🔥</button>
+            <button type="button" class="react-btn" data-emoji="😱" title="Shocked">😱</button>
+            <button type="button" class="react-btn" data-emoji="❤️" title="Love">❤️</button>
+            <button type="button" class="react-btn" data-emoji="👏" title="Clap">👏</button>
+            <button type="button" class="react-btn" data-emoji="🍿" title="Popcorn">🍿</button>
+          </div>
+        </div>
+
+        <!-- Status Bar -->
+        <div id="syncBanner" class="sync-banner">
+          <span id="syncBannerText">Mode: Local Sync • Ready to select media</span>
+        </div>
+      </section>
+
+      <!-- Sidebar: Voice Channel + Room Chat + Friends & Private DM -->
+      <aside class="sidebar-column">
+        <div class="voice-strip">
+          <div class="voice-strip-header">
+            <span class="voice-title">Voice Channel (<span id="voiceCount">0</span>)</span>
+            <span id="duckingBadge" class="badge-pill">Auto-Duck On</span>
+          </div>
+          <div id="voiceAvatars" class="voice-avatars"></div>
+        </div>
+
+        <!-- Navigation Tabs -->
+        <div class="sidebar-tabs" role="tablist">
+          <button type="button" id="tabChatBtn" class="tab-btn active" role="tab" aria-selected="true">
+            Room Chat <span id="unreadBadge" class="unread-badge hidden">0</span>
+          </button>
+          <button type="button" id="tabFriendsBtn" class="tab-btn" role="tab" aria-selected="false">
+            Friends (<span id="peerCount">1</span>) <span id="friendsUnreadBadge" class="unread-badge hidden">0</span>
+          </button>
+        </div>
+
+        <!-- Room Chat Panel -->
+        <div id="chatPanel" class="tab-panel active">
+          <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+          <form id="chatForm" class="chat-form">
+            <input
+              id="chatInput"
+              type="text"
+              maxlength="1000"
+              autocomplete="off"
+              placeholder="Message everyone..."
+            />
+            <button type="submit" class="btn btn-primary btn-sm">Send</button>
+          </form>
+        </div>
+
+        <!-- Friends & Individual Private DM Panel -->
+        <div id="friendsPanel" class="tab-panel">
+          <!-- Friends Roster View -->
+          <div id="friendsListView" class="friends-subview">
+            <ul id="friendsList" class="friends-list"></ul>
+          </div>
+
+          <!-- Individual 1-on-1 Private Chat View -->
+          <div id="dmThreadView" class="friends-subview hidden">
+            <div class="dm-header">
+              <button type="button" id="dmBackBtn" class="btn btn-secondary btn-sm" aria-label="Back to Friends">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                Friends
+              </button>
+              <div class="dm-peer-info">
+                <span id="dmPeerAvatar" class="avatar-circle sm">?</span>
+                <div class="dm-peer-text">
+                  <strong id="dmPeerName">Friend</strong>
+                  <span class="dm-privacy-label">Private chat</span>
+                </div>
+              </div>
+            </div>
+            <div id="dmMessages" class="chat-messages" aria-live="polite"></div>
+            <form id="dmForm" class="chat-form">
+              <input
+                id="dmInput"
+                type="text"
+                maxlength="1000"
+                autocomplete="off"
+                placeholder="Send private message..."
+              />
+              <button type="submit" class="btn btn-primary btn-sm">Send</button>
+            </form>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- SETTINGS MODAL -->
+  <dialog id="settingsDialog" class="settings-dialog">
+    <div class="dialog-header">
+      <h3>Theater &amp; Audio Settings</h3>
+      <button type="button" id="closeSettingsBtn" class="btn btn-sm btn-icon" aria-label="Close">✕</button>
+    </div>
+    <div class="dialog-body">
+      <label class="toggle-row">
+        <span>
+          <strong>Voice Auto-Ducking</strong>
+          <small>Automatically lowers movie volume while friends speak</small>
+        </span>
+        <input type="checkbox" id="duckingToggle" checked />
+      </label>
+
+      <label class="toggle-row">
+        <span>
+          <strong>Floating Reactions</strong>
+          <small>Display live emoji reactions over the video player</small>
+        </span>
+        <input type="checkbox" id="reactionsToggle" checked />
+      </label>
+
+      <label class="toggle-row" id="guestControlRow">
+        <span>
+          <strong>Shared Playback Control</strong>
+          <small>Allow all participants to play, pause, and seek</small>
+        </span>
+        <input type="checkbox" id="guestControlToggle" />
+      </label>
+
+      <hr class="divider" />
+
+      <div class="turn-section">
+        <h4>Custom TURN Relay (Optional)</h4>
+        <p class="tiny-note">
+          Only needed if strict carrier or institutional firewalls block direct P2P media.
+        </p>
+        <div class="field-group">
+          <label for="turnUrlInput">TURN URL</label>
+          <input id="turnUrlInput" type="text" placeholder="turn:a.relay.metered.ca:80" />
+        </div>
+        <div class="turn-creds-grid">
+          <div class="field-group">
+            <label for="turnUserInput">Username</label>
+            <input id="turnUserInput" type="text" placeholder="username" />
+          </div>
+          <div class="field-group">
+            <label for="turnPassInput">Credential</label>
+            <input id="turnPassInput" type="password" placeholder="password" />
+          </div>
+        </div>
+        <button type="button" id="saveTurnBtn" class="btn btn-secondary btn-sm">
+          Save &amp; Reconnect Voice
+        </button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- INVITE / SHARE MODAL -->
+  <dialog id="inviteDialog" class="settings-dialog">
+    <div class="dialog-header">
+      <h3>Invite Friends</h3>
+      <button type="button" id="closeInviteBtn" class="btn btn-sm btn-icon" aria-label="Close">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div id="localhostWarningBox" class="video-error-box hidden">
+        You are viewing <strong>localhost</strong>. Share a network or public HTTPS URL so other devices can connect.
+      </div>
+
+      <div id="lanShareSection" class="hidden">
+        <div class="field-group">
+          <label for="lanShareInput">Local Wi-Fi URL</label>
+          <div class="input-with-btn">
+            <input id="lanShareInput" type="text" readonly />
+            <button type="button" id="copyLanLinkBtn" class="btn btn-secondary btn-sm">Copy</button>
+          </div>
+          <p class="tiny-note">Works on devices connected to the same Wi-Fi network.</p>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label for="publicShareInput">Public HTTPS URL</label>
+        <div class="input-with-btn">
+          <input id="publicShareInput" type="text" readonly />
+          <button type="button" id="copyPublicLinkBtn" class="btn btn-primary btn-sm">Copy</button>
+        </div>
+        <p id="publicShareNote" class="tiny-note">
+          Launch <strong>CineSync.bat</strong> to automatically generate a public HTTPS link for remote friends.
+        </p>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Toast Notification -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- Hidden Audio Pool -->
+  <div id="remoteAudioPool" class="hidden" aria-hidden="true"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
