@@ -181,7 +181,7 @@ const state = {
   programmaticVolumeChange: false,
 
   // Preferences & UI
-  duckingEnabled: true,
+  duckingEnabled: false,
   reactionsEnabled: true,
   unreadMessages: 0,
   activeTab: "chat",
@@ -464,7 +464,7 @@ function applyVolumeDucking(anyRemoteSpeaking) {
       state.userPreferredVolume = els.moviePlayer.volume;
       state.isDucked = true;
       state.programmaticVolumeChange = true;
-      els.moviePlayer.volume = Math.max(0.08, state.userPreferredVolume * 0.28);
+      els.moviePlayer.volume = Math.max(0.25, state.userPreferredVolume * 0.6);
       setTimeout(() => {
         state.programmaticVolumeChange = false;
       }, 60);
@@ -1134,21 +1134,59 @@ function clearVideoError() {
   els.videoErrorBox.classList.add("hidden");
 }
 
-function attachVideoErrorHandler(fileName) {
+function attachVideoErrorHandler(fileName, options = {}) {
   const video = els.moviePlayer;
+  let recoveryAttempts = 0;
+
   video.onerror = () => {
     const code = video.error ? video.error.code : 0;
-    let detail = "Could not load this video file.";
-    if (code === 4 || code === 3) {
+    const errMsg = video.error && video.error.message ? video.error.message : "";
+    const failedAt = video.currentTime || 0;
+
+    // Auto-recover once from a mid-movie corrupted frame / GPU decoder reset (MEDIA_ERR_DECODE)
+    if (code === 3 && failedAt > 1 && state.localObjectUrl && recoveryAttempts < 2) {
+      recoveryAttempts++;
+      const resumeAt = failedAt + 1.5;
+      showToast(`Recovering playback past glitch at ${formatTime(failedAt)}...`);
+      runSuppressed(() => {
+        video.src = state.localObjectUrl;
+        video.load();
+      });
+      video.oncanplay = async () => {
+        video.oncanplay = null;
+        try {
+          video.currentTime = resumeAt;
+          await video.play();
+          if (options.onRecoveredStream && typeof (video.captureStream || video.mozCaptureStream) === "function") {
+            await new Promise((r) => setTimeout(r, 200));
+            const captureFn = video.captureStream || video.mozCaptureStream;
+            const captured = captureFn.call(video, 30);
+            if (captured && captured.getVideoTracks().length > 0) {
+              activateHostStream(captured, "file", `Streaming: ${fileName}`);
+            }
+          }
+        } catch {
+          // Fall through to error display if recovery fails
+        }
+      };
+      return;
+    }
+
+    let detail = `Could not play "${fileName}".`;
+    if (code === 3) {
       detail =
-        `Browser-ala "${fileName}" format/codec (e.g. .mkv HEVC/x265 or AC3 audio) play panna mudiyala! ` +
-        `Fix: .mp4 (H.264) file select pannunga OR VLC-la movie play panni 'Live Stream -> Share Screen / Tab' use pannunga.`;
+        `Browser video decoder stopped at ${formatTime(failedAt)} (${errMsg || "corrupted frame or large-file memory glitch"}). ` +
+        `Try clicking Select/Stream again and jumping past ${formatTime(failedAt)}, OR play it in VLC and use "Share Screen / Tab".`;
+    } else if (code === 4) {
+      detail =
+        `Browser cannot play "${fileName}" format/codec (e.g. HEVC/x265 or AC3 audio). ` +
+        `Use an MP4 (H.264/AAC) file, or play it in VLC and click "Share Screen / Tab".`;
     } else if (code === 2) {
-      detail = `Network/file read error for "${fileName}". If it's on OneDrive, download offline first!`;
+      detail = `File or network read error for "${fileName}". If it is on OneDrive or a slow stream, copy/check locally.`;
     }
     state.hasLoadedSource = false;
     showVideoError(detail);
-    showToast("Video format not supported by browser — see message");
+    showToast("Video playback error — see message on screen");
   };
 }
 
@@ -1681,7 +1719,7 @@ async function startLiveStreamFromFile(file) {
   const url = URL.createObjectURL(file);
   state.localObjectUrl = url;
   video.muted = false;
-  attachVideoErrorHandler(file.name);
+  attachVideoErrorHandler(file.name, { onRecoveredStream: true });
   video.src = url;
   state.hasLoadedSource = true;
   els.videoSetupOverlay.classList.add("hidden");
@@ -1783,7 +1821,8 @@ async function applyVideoSenderQuality(sender) {
       params.encodings = [{}];
     }
     params.encodings[0].maxBitrate = maxBitrate;
-    params.degradationPreference = "balanced";
+    // Keep crisp resolution instead of downscaling to blurry video during brief dips
+    params.degradationPreference = maxBitrate >= 2000000 ? "maintain-resolution" : "balanced";
     await sender.setParameters(params);
   } catch {
     // Some browsers restrict setParameters fields; ignore gracefully
@@ -2771,6 +2810,7 @@ async function applyViewerQualitySelection(silent = false) {
             if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
             params.encodings[0].maxBitrate = preset.maxBitrate;
             params.encodings[0].scaleResolutionDownBy = preset.scaleResolutionDownBy;
+            params.degradationPreference = preset.maxBitrate >= 2000000 ? "maintain-resolution" : "balanced";
             await sender.setParameters(params);
           } catch {
             // ignore
