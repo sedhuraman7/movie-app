@@ -143,6 +143,9 @@
           <span class="dot"></span>
           <span id="connStatusText">Connecting</span>
         </span>
+        <button type="button" id="openQuotaBtn" class="btn btn-sm btn-secondary quota-pill" title="View LiveKit Free Data & Movies Left">
+          <span id="quotaPillText">Quota</span>
+        </button>
         <button type="button" id="openSettingsBtn" class="btn btn-sm btn-icon" aria-label="Room Settings" title="Settings">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </button>
@@ -499,6 +502,97 @@
         <p id="publicShareNote" class="tiny-note">
           Launch <strong>CineSync.bat</strong> to automatically generate a public HTTPS link for remote friends.
         </p>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- DATA QUOTA & MOVIES LEFT MODAL -->
+  <dialog id="quotaDialog" class="settings-dialog quota-dialog">
+    <div class="dialog-header">
+      <h3>SFU Data &amp; Movies Left</h3>
+      <button type="button" id="closeQuotaBtn" class="btn btn-sm btn-icon" aria-label="Close">✕</button>
+    </div>
+    <div class="dialog-body">
+      <div class="quota-session-banner">
+        <span id="quotaSessionSummary">This Session: 0 MB · 0 mins</span>
+        <span id="quotaScopeBadge" class="quota-scope-tag">Tracked In-App</span>
+      </div>
+
+      <div class="quota-meter-card">
+        <div class="quota-meter-head">
+          <strong>Monthly Stream Data (50 GB Free)</strong>
+          <span id="quotaGbText">0.00 / 50.00 GB</span>
+        </div>
+        <div class="quota-progress-track">
+          <div id="quotaGbBar" class="quota-progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="quota-meter-sub">
+          <span id="quotaGbLeftText">50.00 GB remaining this month</span>
+        </div>
+      </div>
+
+      <div class="quota-meter-card">
+        <div class="quota-meter-head">
+          <strong>WebRTC Participant Mins (5,000 Free)</strong>
+          <span id="quotaMinsText">0 / 5,000 mins</span>
+        </div>
+        <div class="quota-progress-track">
+          <div id="quotaMinsBar" class="quota-progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="quota-meter-sub">
+          <span id="quotaMinsLeftText">5,000 mins remaining this month</span>
+        </div>
+      </div>
+
+      <hr class="divider" />
+
+      <div class="quota-calc-header">
+        <h4>How Many Movies Can We Watch?</h4>
+        <div class="quota-calc-controls">
+          <select id="quotaPeopleSelect" class="toolbar-select" aria-label="People Watching">
+            <option value="2">2 People (Host + 1)</option>
+            <option value="3">3 People (Host + 2)</option>
+            <option value="4" selected>4 People (Host + 3)</option>
+            <option value="5">5 People (Host + 4)</option>
+            <option value="6">6 People (Host + 5)</option>
+            <option value="8">8 People (Host + 7)</option>
+          </select>
+          <select id="quotaDurationSelect" class="toolbar-select" aria-label="Movie Length">
+            <option value="1.5">1.5 Hr Movie</option>
+            <option value="2" selected>2 Hr Movie</option>
+            <option value="2.5">2.5 Hr Movie</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="quotaMoviesList" class="quota-movies-list"></div>
+
+      <hr class="divider" />
+
+      <div class="quota-cal-section">
+        <div class="quota-cal-head">
+          <h4>Sync With LiveKit Dashboard</h4>
+          <a href="https://cloud.livekit.io" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">
+            Open LiveKit
+          </a>
+        </div>
+        <p class="tiny-note">
+          Match numbers with LiveKit Cloud &rarr; Usage tab anytime for 100% accuracy. No credit card = ₹0 surprise charges.
+        </p>
+        <div class="quota-cal-grid">
+          <div class="field-group">
+            <label for="calUsedGbInput">Used GB</label>
+            <input id="calUsedGbInput" type="number" min="0" max="50" step="0.01" placeholder="e.g. 2.5" />
+          </div>
+          <div class="field-group">
+            <label for="calUsedMinsInput">Used Mins</label>
+            <input id="calUsedMinsInput" type="number" min="0" max="5000" step="1" placeholder="e.g. 240" />
+          </div>
+        </div>
+        <div class="quota-cal-actions">
+          <button type="button" id="saveQuotaCalBtn" class="btn btn-primary btn-sm">Save Match</button>
+          <button type="button" id="resetQuotaBtn" class="btn btn-secondary btn-sm">Reset Month</button>
+        </div>
       </div>
     </div>
   </dialog>

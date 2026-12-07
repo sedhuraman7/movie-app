@@ -6,6 +6,7 @@ const STORAGE_KEYS = {
   turnConfig: "cinesync_turn_config",
   ducking: "cinesync_ducking",
   reactions: "cinesync_reactions",
+  sfuUsage: "cinesync_sfu_usage_v1",
 };
 
 const els = {
@@ -25,6 +26,8 @@ const els = {
   connStatusPill: document.getElementById("connStatusPill"),
   connStatusText: document.getElementById("connStatusText"),
   openSettingsBtn: document.getElementById("openSettingsBtn"),
+  openQuotaBtn: document.getElementById("openQuotaBtn"),
+  quotaPillText: document.getElementById("quotaPillText"),
   leaveRoomBtn: document.getElementById("leaveRoomBtn"),
 
   moviePlayer: document.getElementById("moviePlayer"),
@@ -123,6 +126,24 @@ const els = {
   welcomeSubtitle: document.getElementById("welcomeSubtitle"),
   welcomeStartBtn: document.getElementById("welcomeStartBtn"),
 
+  quotaDialog: document.getElementById("quotaDialog"),
+  closeQuotaBtn: document.getElementById("closeQuotaBtn"),
+  quotaSessionSummary: document.getElementById("quotaSessionSummary"),
+  quotaScopeBadge: document.getElementById("quotaScopeBadge"),
+  quotaGbText: document.getElementById("quotaGbText"),
+  quotaGbBar: document.getElementById("quotaGbBar"),
+  quotaGbLeftText: document.getElementById("quotaGbLeftText"),
+  quotaMinsText: document.getElementById("quotaMinsText"),
+  quotaMinsBar: document.getElementById("quotaMinsBar"),
+  quotaMinsLeftText: document.getElementById("quotaMinsLeftText"),
+  quotaPeopleSelect: document.getElementById("quotaPeopleSelect"),
+  quotaDurationSelect: document.getElementById("quotaDurationSelect"),
+  quotaMoviesList: document.getElementById("quotaMoviesList"),
+  calUsedGbInput: document.getElementById("calUsedGbInput"),
+  calUsedMinsInput: document.getElementById("calUsedMinsInput"),
+  saveQuotaCalBtn: document.getElementById("saveQuotaCalBtn"),
+  resetQuotaBtn: document.getElementById("resetQuotaBtn"),
+
   toastContainer: document.getElementById("toastContainer"),
   remoteAudioPool: document.getElementById("remoteAudioPool"),
 };
@@ -165,6 +186,10 @@ const state = {
   lkRemoteVideoPubs: new Map(), // trackSid -> RemoteTrackPublication
   lkActiveSpeakerIds: new Set(),
   lkStatsTimer: null,
+  lkQuotaTimer: null,
+  lkLastByteCounters: new Map(),
+  sessionSfuBytes: 0,
+  sessionSfuMins: 0,
   voicePeers: new Map(), // peerId -> { pc, audioEl, stream, analyser, speaking }
   streamPeers: new Map(), // peerId -> RTCPeerConnection
   localMicStream: null,
@@ -548,6 +573,10 @@ async function enterRoom(roomId, name) {
   state.intentionalLeave = false;
   state.roomId = roomId;
   state.selfName = name;
+  state.sessionSfuBytes = 0;
+  state.sessionSfuMins = 0;
+  state.lkLastByteCounters.clear();
+  updateQuotaPill();
   state.selfPeerId = sessionStorage.getItem("cinesync_peer_id") || crypto.randomUUID().slice(0, 12);
   sessionStorage.setItem("cinesync_peer_id", state.selfPeerId);
 
@@ -594,6 +623,7 @@ async function fetchServerCapabilities() {
     state.localHostPickerAvailable = false;
     state.livekitEnabled = false;
   }
+  updateQuotaPill();
 }
 
 // ---------------- LiveKit SFU Integration (10+ Viewers & Built-in TURN) ----------------
@@ -654,6 +684,7 @@ async function connectLivekitSfu() {
         const stream = new MediaStream([track.mediaStreamTrack]);
         state.lkRemoteAudioEls.set(publication.trackSid, {
           audioEl,
+          track,
           analyser: createAnalyserForStream(stream),
           speaking: false,
           peerId: participant.identity,
@@ -731,6 +762,7 @@ async function connectLivekitSfu() {
     });
 
     await lkRoom.connect(data.url, data.token);
+    startLivekitQuotaTracker();
 
     if (state.micEnabled) {
       await lkRoom.localParticipant.setMicrophoneEnabled(true).catch(() => {});
@@ -887,6 +919,7 @@ function applyLivekitViewerQualityToPub(pub) {
 
 function disconnectLivekitSfu() {
   stopLivekitVideoStatsMonitor();
+  stopLivekitQuotaTracker();
   state.lkMoviePublications = [];
   state.lkMovieStream = null;
   state.lkRemoteVideoPubs.clear();
@@ -3298,4 +3331,289 @@ if (els.welcomeStartBtn && els.welcomeDialog) {
 applyScreenFitMode(localStorage.getItem("cinesync_screen_fit") || "contain");
 setupPwaInstall();
 loadSavedPreferences();
+initQuotaTrackerUi();
 showToast("Welcome to CineSync — Powered by Sedhuraman");
+
+// ---------------- Monthly SFU Quota & Remaining Movies Tracker ----------------
+
+const LIVEKIT_MONTHLY_GB_LIMIT = 50;
+const LIVEKIT_MONTHLY_MINS_LIMIT = 5000;
+
+function getCurrentMonthKey() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
+function loadMonthlySfuUsage() {
+  const monthKey = getCurrentMonthKey();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.sfuUsage);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.monthKey === monthKey) {
+        return {
+          monthKey,
+          bytes: Math.max(0, Number(parsed.bytes) || 0),
+          mins: Math.max(0, Number(parsed.mins) || 0),
+        };
+      }
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  const fresh = { monthKey, bytes: 0, mins: 0 };
+  saveMonthlySfuUsage(fresh);
+  return fresh;
+}
+
+function saveMonthlySfuUsage(usage) {
+  try {
+    localStorage.setItem(STORAGE_KEYS.sfuUsage, JSON.stringify(usage));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function formatDataSize(bytes) {
+  const gb = bytes / (1000 * 1000 * 1000);
+  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  const mb = bytes / (1000 * 1000);
+  return `${mb.toFixed(1)} MB`;
+}
+
+function updateQuotaPill() {
+  if (!els.quotaPillText) return;
+  const usage = loadMonthlySfuUsage();
+  const usedGb = usage.bytes / (1000 * 1000 * 1000);
+  const leftGb = Math.max(0, LIVEKIT_MONTHLY_GB_LIMIT - usedGb);
+  els.quotaPillText.textContent = state.livekitEnabled
+    ? `${leftGb.toFixed(1)} GB left`
+    : "Quota";
+}
+
+function setProgressBar(el, pct) {
+  if (!el) return;
+  const clamped = Math.max(0, Math.min(100, pct));
+  el.style.width = `${clamped.toFixed(1)}%`;
+  el.classList.remove("warn", "danger");
+  if (clamped >= 92) el.classList.add("danger");
+  else if (clamped >= 75) el.classList.add("warn");
+}
+
+function renderQuotaModal() {
+  const usage = loadMonthlySfuUsage();
+  const usedGb = usage.bytes / (1000 * 1000 * 1000);
+  const leftGb = Math.max(0, LIVEKIT_MONTHLY_GB_LIMIT - usedGb);
+  const usedMins = usage.mins;
+  const leftMins = Math.max(0, LIVEKIT_MONTHLY_MINS_LIMIT - usedMins);
+
+  if (els.quotaSessionSummary) {
+    els.quotaSessionSummary.textContent = `This Session: ${formatDataSize(state.sessionSfuBytes)} · ${Math.round(state.sessionSfuMins)} mins`;
+  }
+  if (els.quotaScopeBadge) {
+    els.quotaScopeBadge.textContent = isHost() ? "Whole Room (Host)" : "This Device (Viewer)";
+  }
+
+  if (els.quotaGbText) els.quotaGbText.textContent = `${usedGb.toFixed(2)} / ${LIVEKIT_MONTHLY_GB_LIMIT.toFixed(2)} GB`;
+  if (els.quotaGbLeftText) els.quotaGbLeftText.textContent = `${leftGb.toFixed(2)} GB remaining this month`;
+  setProgressBar(els.quotaGbBar, (usedGb / LIVEKIT_MONTHLY_GB_LIMIT) * 100);
+
+  if (els.quotaMinsText) els.quotaMinsText.textContent = `${Math.round(usedMins).toLocaleString()} / ${LIVEKIT_MONTHLY_MINS_LIMIT.toLocaleString()} mins`;
+  if (els.quotaMinsLeftText) els.quotaMinsLeftText.textContent = `${Math.round(leftMins).toLocaleString()} participant-mins remaining`;
+  setProgressBar(els.quotaMinsBar, (usedMins / LIVEKIT_MONTHLY_MINS_LIMIT) * 100);
+
+  if (!els.quotaMoviesList) return;
+  const totalPeople = Math.max(2, parseInt((els.quotaPeopleSelect && els.quotaPeopleSelect.value) || "4", 10));
+  const viewers = Math.max(1, totalPeople - 1);
+  const hours = parseFloat((els.quotaDurationSelect && els.quotaDurationSelect.value) || "2");
+  const minsPerMovie = totalPeople * hours * 60;
+
+  const modes = [
+    { name: "1080p Ultra Sharp (6 Mbps)", mbps: 6.0 },
+    { name: "720p+ Crisp HD (3.5 Mbps)", mbps: 3.5 },
+    { name: "Data Saver (1.2 Mbps)", mbps: 1.2 },
+  ];
+
+  const rowsHtml = modes
+    .map((m) => {
+      // 1 Mbps * 3600s / 8 bits / 1000 MB per GB = 0.45 GB per hour per viewer
+      const gbPerMovie = m.mbps * 0.45 * hours * viewers;
+      const byData = gbPerMovie > 0 ? Math.floor(leftGb / gbPerMovie) : 999;
+      const byMins = minsPerMovie > 0 ? Math.floor(leftMins / minsPerMovie) : 999;
+      const moviesLeft = Math.max(0, Math.min(byData, byMins));
+      const bottleneck = byData <= byMins ? "50 GB cap" : "5k mins cap";
+      const lowCls = moviesLeft <= 2 ? " low" : "";
+      return `
+        <div class="quota-movie-row">
+          <div>
+            <strong>${m.name}</strong>
+            <div class="quota-movie-meta">~${gbPerMovie.toFixed(1)} GB &amp; ${Math.round(minsPerMovie)} mins / movie</div>
+          </div>
+          <span class="quota-movie-count${lowCls}">~${moviesLeft} movies (${bottleneck})</span>
+        </div>
+      `;
+    })
+    .join("");
+
+  const voiceHrsLeft = Math.floor(leftMins / Math.max(1, totalPeople) / 60);
+  const localSyncRow = `
+    <div class="quota-movie-row">
+      <div>
+        <strong>Local Sync (Mode 1) — Full 4K/1080p</strong>
+        <div class="quota-movie-meta">0 GB movie video on SFU · Voice ~${voiceHrsLeft} hrs left</div>
+      </div>
+      <span class="quota-movie-count">Unlimited ♾️</span>
+    </div>
+  `;
+
+  els.quotaMoviesList.innerHTML = rowsHtml + localSyncRow;
+}
+
+async function sampleTrackStatBytes(track, key, fieldName) {
+  if (!track || typeof track.getRTCStatsReport !== "function") return 0;
+  try {
+    const stats = await track.getRTCStatsReport();
+    let total = 0;
+    stats.forEach((report) => {
+      const val = Number(report[fieldName] || 0);
+      if (val > 0 && ((fieldName === "bytesSent" && report.type === "outbound-rtp") || (fieldName === "bytesReceived" && report.type === "inbound-rtp"))) {
+        total += val;
+      }
+    });
+    const prev = state.lkLastByteCounters.get(key);
+    state.lkLastByteCounters.set(key, total);
+    if (prev !== undefined && total >= prev) {
+      return total - prev;
+    }
+  } catch {
+    // ignore stats error
+  }
+  return 0;
+}
+
+async function tickLivekitQuota() {
+  if (!isLivekitActive()) return;
+  const intervalSecs = 10;
+  const peopleCount = Math.max(1, state.peers.size);
+  const addedMins = isHost() ? (intervalSecs / 60) * peopleCount : intervalSecs / 60;
+
+  let addedBytes = 0;
+  if (isHost()) {
+    const viewerCount = Math.max(0, peopleCount - 1);
+    if (viewerCount > 0) {
+      for (const pub of state.lkMoviePublications) {
+        if (pub && pub.track) {
+          const delta = await sampleTrackStatBytes(pub.track, `out_${pub.trackSid || pub.track.name}`, "bytesSent");
+          addedBytes += delta * viewerCount;
+        }
+      }
+    }
+    // Also count incoming friend voice audio received by Host
+    for (const [sid, entry] of state.lkRemoteAudioEls.entries()) {
+      if (entry && entry.track) {
+        addedBytes += await sampleTrackStatBytes(entry.track, `in_aud_${sid}`, "bytesReceived");
+      }
+    }
+  } else {
+    for (const [sid, pub] of state.lkRemoteVideoPubs.entries()) {
+      if (pub && pub.track) {
+        addedBytes += await sampleTrackStatBytes(pub.track, `in_vid_${sid}`, "bytesReceived");
+      }
+    }
+    for (const [sid, entry] of state.lkRemoteAudioEls.entries()) {
+      if (entry && entry.track) {
+        addedBytes += await sampleTrackStatBytes(entry.track, `in_aud_${sid}`, "bytesReceived");
+      }
+    }
+  }
+
+  state.sessionSfuMins += addedMins;
+  state.sessionSfuBytes += addedBytes;
+
+  const usage = loadMonthlySfuUsage();
+  usage.mins += addedMins;
+  usage.bytes += addedBytes;
+  saveMonthlySfuUsage(usage);
+  updateQuotaPill();
+
+  if (els.quotaDialog && els.quotaDialog.open) {
+    renderQuotaModal();
+  }
+}
+
+function startLivekitQuotaTracker() {
+  stopLivekitQuotaTracker();
+  state.lkLastByteCounters.clear();
+  updateQuotaPill();
+  state.lkQuotaTimer = setInterval(() => {
+    tickLivekitQuota();
+  }, 10000);
+}
+
+function stopLivekitQuotaTracker() {
+  if (state.lkQuotaTimer) {
+    clearInterval(state.lkQuotaTimer);
+    state.lkQuotaTimer = null;
+  }
+  state.lkLastByteCounters.clear();
+}
+
+function initQuotaTrackerUi() {
+  updateQuotaPill();
+  if (els.openQuotaBtn && els.quotaDialog) {
+    els.openQuotaBtn.addEventListener("click", () => {
+      if (els.quotaPeopleSelect && state.peers.size >= 2) {
+        const opts = [2, 3, 4, 5, 6, 8];
+        const closest = opts.find((v) => v >= state.peers.size) || 8;
+        els.quotaPeopleSelect.value = String(closest);
+      }
+      const usage = loadMonthlySfuUsage();
+      if (els.calUsedGbInput) els.calUsedGbInput.value = (usage.bytes / (1000 * 1000 * 1000)).toFixed(2);
+      if (els.calUsedMinsInput) els.calUsedMinsInput.value = String(Math.round(usage.mins));
+      renderQuotaModal();
+      els.quotaDialog.showModal();
+    });
+  }
+  if (els.closeQuotaBtn && els.quotaDialog) {
+    els.closeQuotaBtn.addEventListener("click", () => els.quotaDialog.close());
+    els.quotaDialog.addEventListener("click", (e) => {
+      if (e.target === els.quotaDialog) els.quotaDialog.close();
+    });
+  }
+  if (els.quotaPeopleSelect) {
+    els.quotaPeopleSelect.addEventListener("change", renderQuotaModal);
+  }
+  if (els.quotaDurationSelect) {
+    els.quotaDurationSelect.addEventListener("change", renderQuotaModal);
+  }
+  if (els.saveQuotaCalBtn) {
+    els.saveQuotaCalBtn.addEventListener("click", () => {
+      const gbVal = Math.max(0, Math.min(LIVEKIT_MONTHLY_GB_LIMIT, parseFloat(els.calUsedGbInput.value) || 0));
+      const minsVal = Math.max(0, Math.min(LIVEKIT_MONTHLY_MINS_LIMIT, parseFloat(els.calUsedMinsInput.value) || 0));
+      const updated = {
+        monthKey: getCurrentMonthKey(),
+        bytes: Math.round(gbVal * 1000 * 1000 * 1000),
+        mins: minsVal,
+      };
+      saveMonthlySfuUsage(updated);
+      updateQuotaPill();
+      renderQuotaModal();
+      showToast("Monthly quota synced with your numbers");
+    });
+  }
+  if (els.resetQuotaBtn) {
+    els.resetQuotaBtn.addEventListener("click", () => {
+      const reset = { monthKey: getCurrentMonthKey(), bytes: 0, mins: 0 };
+      saveMonthlySfuUsage(reset);
+      state.sessionSfuBytes = 0;
+      state.sessionSfuMins = 0;
+      if (els.calUsedGbInput) els.calUsedGbInput.value = "0.00";
+      if (els.calUsedMinsInput) els.calUsedMinsInput.value = "0";
+      updateQuotaPill();
+      renderQuotaModal();
+      showToast("Monthly counter reset to 0");
+    });
+  }
+}

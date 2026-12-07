@@ -1338,3 +1338,170 @@ select:hover {
     max-height: 56dvh;
   }
 }
+
+/* ---------- Quota Pill & Movies Left Dialog ---------- */
+.quota-pill {
+  font-size: 0.76rem;
+  padding: 0.36rem 0.65rem;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.quota-dialog {
+  width: min(94vw, 490px);
+  max-height: 90dvh;
+  overflow-y: auto;
+}
+
+.quota-session-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.8rem;
+}
+
+.quota-scope-tag {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  padding: 0.16rem 0.45rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.quota-meter-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.quota-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.82rem;
+}
+
+.quota-meter-head span {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.quota-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--emerald);
+  transition: width 0.25s ease, background 0.25s ease;
+}
+
+.quota-progress-fill.warn {
+  background: var(--amber);
+}
+
+.quota-progress-fill.danger {
+  background: var(--danger);
+}
+
+.quota-meter-sub {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.quota-calc-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.quota-calc-header h4,
+.quota-cal-head h4 {
+  margin: 0;
+  font-size: 0.88rem;
+}
+
+.quota-calc-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+
+.quota-movies-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+}
+
+.quota-movie-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.8rem;
+}
+
+.quota-movie-row strong {
+  color: var(--text-primary);
+}
+
+.quota-movie-meta {
+  color: var(--text-muted);
+  font-size: 0.73rem;
+}
+
+.quota-movie-count {
+  font-weight: 700;
+  color: var(--emerald);
+  white-space: nowrap;
+}
+
+.quota-movie-count.low {
+  color: var(--amber);
+}
+
+.quota-cal-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.quota-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.quota-cal-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.5rem;
+}
+
+.quota-cal-actions {
+  display: flex;
+  gap: 0.5rem;
+}
