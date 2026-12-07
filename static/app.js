@@ -164,6 +164,7 @@ const state = {
   lkRemoteAudioEls: new Map(), // trackSid -> { audioEl, analyser, speaking, peerId }
   lkRemoteVideoPubs: new Map(), // trackSid -> RemoteTrackPublication
   lkActiveSpeakerIds: new Set(),
+  lkStatsTimer: null,
   voicePeers: new Map(), // peerId -> { pc, audioEl, stream, analyser, speaking }
   streamPeers: new Map(), // peerId -> RTCPeerConnection
   localMicStream: null,
@@ -630,8 +631,8 @@ async function connectLivekitSfu() {
 
     const LK = window.LivekitClient;
     const lkRoom = new LK.Room({
-      adaptiveStream: true,
-      dynacast: true,
+      adaptiveStream: false,
+      dynacast: false,
     });
     state.livekitRoom = lkRoom;
 
@@ -673,6 +674,7 @@ async function connectLivekitSfu() {
       if (track.kind === LK.Track.Kind.Video) {
         state.lkRemoteVideoPubs.set(publication.trackSid, publication);
         applyLivekitViewerQualityToPub(publication);
+        startLivekitVideoStatsMonitor(track);
       }
 
       const video = els.moviePlayer;
@@ -715,6 +717,7 @@ async function connectLivekitSfu() {
       if (state.lkMovieStream && track.mediaStreamTrack) {
         state.lkMovieStream.removeTrack(track.mediaStreamTrack);
         if (state.lkMovieStream.getVideoTracks().length === 0 && !isHost()) {
+          stopLivekitVideoStatsMonitor();
           state.lkMovieStream = null;
           resetVideoElement();
           updateUiForRoomState();
@@ -740,12 +743,82 @@ async function connectLivekitSfu() {
   }
 }
 
+async function applyLivekitSenderParams(maxBitrate, scaleResolutionDownBy = 1.0) {
+  for (const pub of state.lkMoviePublications) {
+    const sender = pub && pub.track && pub.track.sender;
+    if (sender && sender.track && sender.track.kind === "video") {
+      try {
+        const params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+        params.encodings[0].maxBitrate = maxBitrate;
+        params.encodings[0].maxFramerate = 30;
+        params.encodings[0].scaleResolutionDownBy = scaleResolutionDownBy;
+        params.degradationPreference = maxBitrate >= 2000000 ? "maintain-resolution" : "balanced";
+        await sender.setParameters(params);
+      } catch {
+        // Ignore browser-specific parameter restrictions
+      }
+    }
+  }
+}
+
+function stopLivekitVideoStatsMonitor() {
+  if (state.lkStatsTimer) {
+    clearInterval(state.lkStatsTimer);
+    state.lkStatsTimer = null;
+  }
+}
+
+function startLivekitVideoStatsMonitor(track) {
+  stopLivekitVideoStatsMonitor();
+  let lastBytes = 0;
+  let lastTs = 0;
+  state.lkStatsTimer = setInterval(async () => {
+    if (!state.livekitRoom || state.livekitRoom.state !== "connected") {
+      stopLivekitVideoStatsMonitor();
+      return;
+    }
+    const video = els.moviePlayer;
+    let width = video ? video.videoWidth : 0;
+    let height = video ? video.videoHeight : 0;
+    let fps = 0;
+    let mbpsText = "";
+    try {
+      if (track && typeof track.getRTCStatsReport === "function") {
+        const stats = await track.getRTCStatsReport();
+        stats.forEach((report) => {
+          if (report.type === "inbound-rtp" && report.kind === "video") {
+            width = report.frameWidth || width;
+            height = report.frameHeight || height;
+            fps = Math.round(report.framesPerSecond || 0);
+            const bytes = report.bytesReceived || 0;
+            const ts = report.timestamp || Date.now();
+            if (lastTs > 0 && ts > lastTs && bytes >= lastBytes) {
+              const mbps = ((bytes - lastBytes) * 8) / ((ts - lastTs) * 1000);
+              if (Number.isFinite(mbps) && mbps > 0.05) {
+                mbpsText = ` · ${mbps.toFixed(1)} Mbps`;
+              }
+            }
+            lastBytes = bytes;
+            lastTs = ts;
+          }
+        });
+      }
+    } catch {
+      // Ignore stats failure
+    }
+    if (width > 0 && height > 0) {
+      updateSyncBanner(`Live SFU: ${width}x${height}${fps ? ` @ ${fps}fps` : ""}${mbpsText}`);
+    }
+  }, 2000);
+}
+
 async function publishHostStreamToLivekit(mediaStream) {
   if (!isLivekitActive() || !mediaStream) return;
   const LK = window.LivekitClient;
   await unpublishHostStreamFromLivekit();
 
-  const maxBitrate = parseInt(els.streamQualitySelect.value || "2000000", 10);
+  const maxBitrate = parseInt(els.streamQualitySelect.value || "3500000", 10);
   const videoTrack = mediaStream.getVideoTracks()[0];
   const audioTrack = mediaStream.getAudioTracks()[0];
 
@@ -754,13 +827,17 @@ async function publishHostStreamToLivekit(mediaStream) {
       const vPub = await state.livekitRoom.localParticipant.publishTrack(videoTrack, {
         name: "movie-video",
         source: LK.Track.Source.ScreenShare,
-        simulcast: true,
+        simulcast: false,
+        videoCodec: "h264",
+        backupCodec: true,
+        degradationPreference: "maintain-resolution",
         videoEncoding: {
           maxBitrate,
           maxFramerate: 30,
         },
       });
       state.lkMoviePublications.push(vPub);
+      await applyLivekitSenderParams(maxBitrate, 1.0);
     }
     if (audioTrack) {
       const aPub = await state.livekitRoom.localParticipant.publishTrack(audioTrack, {
@@ -769,7 +846,9 @@ async function publishHostStreamToLivekit(mediaStream) {
       });
       state.lkMoviePublications.push(aPub);
     }
-    updateSyncBanner("Live via SFU Cloud — supports 10+ friends smoothly");
+    const settings = videoTrack && typeof videoTrack.getSettings === "function" ? videoTrack.getSettings() : {};
+    const resLabel = settings.width && settings.height ? ` (${settings.width}x${settings.height})` : "";
+    updateSyncBanner(`Live SFU HD${resLabel} — crisp single-upload mode`);
   } catch {
     showToast("SFU publish failed — falling back to P2P");
   }
@@ -807,6 +886,7 @@ function applyLivekitViewerQualityToPub(pub) {
 }
 
 function disconnectLivekitSfu() {
+  stopLivekitVideoStatsMonitor();
   state.lkMoviePublications = [];
   state.lkMovieStream = null;
   state.lkRemoteVideoPubs.clear();
@@ -2028,14 +2108,18 @@ async function startLiveStreamFromFile(file) {
     video.oncanplay = null;
     try {
       await video.play();
-      // Give Chromium compositor a moment to paint the first video frame before captureStream
-      await new Promise((r) => setTimeout(r, 200));
+      // Wait until the browser decodes full native videoWidth x videoHeight frames before captureStream
+      for (let i = 0; i < 15; i += 1) {
+        if (video.videoWidth > 0 && video.readyState >= 2) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
       const captured = captureFn.call(video, 30);
       if (!captured || captured.getVideoTracks().length === 0) {
         showVideoError("No playable video track captured. Try .mp4 (H.264) or 'Share Screen / Tab'.");
         return;
       }
-      activateHostStream(captured, "file", `Streaming: ${file.name}`);
+      const resLabel = video.videoWidth > 0 ? ` (${video.videoWidth}x${video.videoHeight})` : "";
+      activateHostStream(captured, "file", `Streaming${resLabel}: ${file.name}`);
     } catch {
       showVideoError("Could not start playback for streaming. Tap play or check the video format.");
     }
@@ -2120,7 +2204,7 @@ function stopLiveStream() {
 }
 
 async function applyVideoSenderQuality(sender) {
-  const maxBitrate = parseInt(els.streamQualitySelect.value || "2000000", 10);
+  const maxBitrate = parseInt(els.streamQualitySelect.value || "3500000", 10);
   try {
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) {
@@ -3036,10 +3120,10 @@ function setupPwaInstall() {
 // ---------------- Screen Fit, Fullscreen & Viewer Quality Controls ----------------
 
 const QUALITY_PRESETS = {
-  high: { maxBitrate: 4000000, scaleResolutionDownBy: 1.0, label: "1080p High" },
-  hd: { maxBitrate: 2000000, scaleResolutionDownBy: 1.0, label: "720p HD" },
-  sd: { maxBitrate: 950000, scaleResolutionDownBy: 1.5, label: "480p SD" },
-  saver: { maxBitrate: 450000, scaleResolutionDownBy: 2.0, label: "360p Saver" },
+  high: { maxBitrate: 6000000, scaleResolutionDownBy: 1.0, label: "1080p Ultra Sharp" },
+  hd: { maxBitrate: 3500000, scaleResolutionDownBy: 1.0, label: "720p+ Crisp HD" },
+  sd: { maxBitrate: 1500000, scaleResolutionDownBy: 1.5, label: "480p Smooth" },
+  saver: { maxBitrate: 700000, scaleResolutionDownBy: 2.0, label: "360p Saver" },
 };
 
 const FIT_MODES = ["contain", "cover", "fill"];
@@ -3108,7 +3192,11 @@ async function applyViewerQualitySelection(silent = false) {
   if (isHost()) {
     // Host updates active stream senders (and syncs host quality dropdown)
     if (els.streamQualitySelect && (key === "high" || key === "hd" || key === "saver")) {
-      els.streamQualitySelect.value = String(preset.maxBitrate);
+      const targetVal = key === "high" ? "6000000" : key === "hd" ? "3500000" : "1200000";
+      els.streamQualitySelect.value = targetVal;
+    }
+    if (isLivekitActive() && state.lkMoviePublications.length > 0) {
+      await applyLivekitSenderParams(preset.maxBitrate, preset.scaleResolutionDownBy);
     }
     for (const pc of state.streamPeers.values()) {
       for (const sender of pc.getSenders()) {
@@ -3169,6 +3257,15 @@ if (els.fsExitBtn) {
 }
 if (els.viewerQualitySelect) {
   els.viewerQualitySelect.addEventListener("change", () => applyViewerQualitySelection(false));
+}
+if (els.streamQualitySelect) {
+  els.streamQualitySelect.addEventListener("change", async () => {
+    const val = parseInt(els.streamQualitySelect.value || "3500000", 10);
+    if (isHost() && state.streamActive && isLivekitActive() && state.lkMoviePublications.length > 0) {
+      await applyLivekitSenderParams(val, 1.0);
+      showToast(`SFU stream bitrate updated to ${(val / 1000000).toFixed(1)} Mbps`);
+    }
+  });
 }
 
 if (els.welcomeStartBtn && els.welcomeDialog) {
