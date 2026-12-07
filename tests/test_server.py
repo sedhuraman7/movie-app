@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import json
+import os
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -181,22 +187,99 @@ class CineSyncServerTests(unittest.TestCase):
         self.assertEqual(len(ranged.content), 16)
 
     def test_automatic_host_failover_on_disconnect(self) -> None:
-        with self.client.websocket_connect("/ws/failover-room") as ws_host:
-            ws_host.send_json({"type": "join", "peerId": "p1", "name": "HostUser"})
-            ws_host.receive_json()
+        orig_grace = server.HOST_FAILOVER_GRACE_SECONDS
+        server.HOST_FAILOVER_GRACE_SECONDS = 0.05
+        try:
+            with self.client.websocket_connect("/ws/failover-room") as ws_host:
+                ws_host.send_json({"type": "join", "peerId": "p1", "name": "HostUser"})
+                ws_host.receive_json()
 
-            with self.client.websocket_connect("/ws/failover-room") as ws_guest:
-                ws_guest.send_json({"type": "join", "peerId": "p2", "name": "NextHost"})
-                ws_guest.receive_json()
-                ws_host.receive_json()  # peer-joined
+                with self.client.websocket_connect("/ws/failover-room") as ws_guest:
+                    ws_guest.send_json({"type": "join", "peerId": "p2", "name": "NextHost"})
+                    ws_guest.receive_json()
+                    ws_host.receive_json()  # peer-joined
 
-                # Host leaves while guest stays connected
-                ws_host.close()
-                peer_left = ws_guest.receive_json()
-                self.assertEqual(peer_left["type"], "peer-left")
-                host_changed = ws_guest.receive_json()
-                self.assertEqual(host_changed["type"], "host-changed")
-                self.assertEqual(host_changed["hostId"], "p2")
+                    # Host drops while guest stays connected; failover occurs after grace period
+                    ws_host.close()
+                    peer_left = ws_guest.receive_json()
+                    self.assertEqual(peer_left["type"], "peer-left")
+                    time.sleep(0.1)
+                    host_changed = ws_guest.receive_json()
+                    self.assertEqual(host_changed["type"], "host-changed")
+                    self.assertEqual(host_changed["hostId"], "p2")
+        finally:
+            server.HOST_FAILOVER_GRACE_SECONDS = orig_grace
+
+    def test_host_grace_period_preserves_host_on_quick_reconnect(self) -> None:
+        orig_grace = server.HOST_FAILOVER_GRACE_SECONDS
+        server.HOST_FAILOVER_GRACE_SECONDS = 0.5
+        try:
+            with self.client.websocket_connect("/ws/grace-room") as ws_host:
+                ws_host.send_json({"type": "join", "peerId": "p1", "name": "HostUser"})
+                ws_host.receive_json()
+
+                with self.client.websocket_connect("/ws/grace-room") as ws_guest:
+                    ws_guest.send_json({"type": "join", "peerId": "p2", "name": "Guest"})
+                    ws_guest.receive_json()
+                    ws_host.receive_json()  # peer-joined
+
+                    # Brief drop & reconnect within grace period preserves p1 as host
+                    ws_host.close()
+                    self.assertEqual(ws_guest.receive_json()["type"], "peer-left")
+
+                    with self.client.websocket_connect("/ws/grace-room") as ws_host_back:
+                        ws_host_back.send_json({"type": "join", "peerId": "p1", "name": "HostUser"})
+                        rejoined_state = ws_host_back.receive_json()
+                        self.assertEqual(rejoined_state["room"]["hostId"], "p1")
+                        self.assertEqual(ws_guest.receive_json()["type"], "peer-joined")
+        finally:
+            server.HOST_FAILOVER_GRACE_SECONDS = orig_grace
+
+    def test_livekit_token_disabled_and_hs256_jwt(self) -> None:
+        # Disabled by default when env vars are unset
+        prev = {k: os.environ.pop(k, None) for k in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")}
+        try:
+            disabled = self.client.post(
+                "/api/livekit/token",
+                json={"roomId": "sfu-room", "peerId": "u1", "name": "Sedhu"},
+            )
+            self.assertEqual(disabled.status_code, 200)
+            self.assertFalse(disabled.json()["enabled"])
+
+            os.environ["LIVEKIT_URL"] = "wss://example.livekit.cloud"
+            os.environ["LIVEKIT_API_KEY"] = "APIkey123"
+            os.environ["LIVEKIT_API_SECRET"] = "SecretKey456"
+
+            enabled = self.client.post(
+                "/api/livekit/token",
+                json={"roomId": "sfu-room", "peerId": "u1", "name": "Sedhu"},
+            )
+            self.assertEqual(enabled.status_code, 200)
+            body = enabled.json()
+            self.assertTrue(body["enabled"])
+            self.assertEqual(body["url"], "wss://example.livekit.cloud")
+
+            parts = body["token"].split(".")
+            self.assertEqual(len(parts), 3)
+            signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+            expected_sig = base64.urlsafe_b64encode(
+                hmac.new(b"SecretKey456", signing_input, hashlib.sha256).digest()
+            ).rstrip(b"=").decode("ascii")
+            self.assertEqual(parts[2], expected_sig)
+
+            padded_payload = parts[1] + "=" * (-len(parts[1]) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(padded_payload).decode("utf-8"))
+            self.assertEqual(claims["iss"], "APIkey123")
+            self.assertEqual(claims["sub"], "u1")
+            self.assertEqual(claims["video"]["room"], "sfu-room")
+            self.assertTrue(claims["video"]["roomJoin"])
+            self.assertTrue(claims["video"]["canPublish"])
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

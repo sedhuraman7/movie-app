@@ -155,8 +155,15 @@ const state = {
   hasLoadedSource: false,
   localFileMeta: null,
 
-  // WebRTC configs & connections
+  // WebRTC & LiveKit SFU configs & connections
   iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }],
+  livekitEnabled: false,
+  livekitRoom: null,
+  lkMoviePublications: [],
+  lkMovieStream: null,
+  lkRemoteAudioEls: new Map(), // trackSid -> { audioEl, analyser, speaking, peerId }
+  lkRemoteVideoPubs: new Map(), // trackSid -> RemoteTrackPublication
+  lkActiveSpeakerIds: new Set(),
   voicePeers: new Map(), // peerId -> { pc, audioEl, stream, analyser, speaking }
   streamPeers: new Map(), // peerId -> RTCPeerConnection
   localMicStream: null,
@@ -511,6 +518,16 @@ function startSpeakingMonitor() {
         changed = true;
       }
     }
+    for (const entry of state.lkRemoteAudioEls.values()) {
+      const speaking =
+        !state.deafened &&
+        (measureRms(entry.analyser) > THRESHOLD || state.lkActiveSpeakerIds.has(entry.peerId));
+      if (speaking) anyRemoteSpeaking = true;
+      if (speaking !== entry.speaking) {
+        entry.speaking = speaking;
+        changed = true;
+      }
+    }
 
     applyVolumeDucking(anyRemoteSpeaking);
     if (changed) renderVoiceStrip();
@@ -548,6 +565,9 @@ async function enterRoom(roomId, name) {
   ensureAudioContext();
   await Promise.all([fetchIceServers(), fetchServerCapabilities()]);
   connectWebSocket();
+  if (state.livekitEnabled && window.LivekitClient) {
+    connectLivekitSfu();
+  }
   startSpeakingMonitor();
   showWelcomePopup(name, roomId);
 }
@@ -567,9 +587,242 @@ async function fetchServerCapabilities() {
     if (res.ok) {
       const info = await res.json();
       state.localHostPickerAvailable = Boolean(info.localHostPicker);
+      state.livekitEnabled = Boolean(info.livekitEnabled);
     }
   } catch {
     state.localHostPickerAvailable = false;
+    state.livekitEnabled = false;
+  }
+}
+
+// ---------------- LiveKit SFU Integration (10+ Viewers & Built-in TURN) ----------------
+
+function isLivekitActive() {
+  return Boolean(
+    state.livekitEnabled &&
+    window.LivekitClient &&
+    state.livekitRoom &&
+    state.livekitRoom.state === "connected"
+  );
+}
+
+async function connectLivekitSfu() {
+  if (!window.LivekitClient || !state.livekitEnabled) return;
+  disconnectLivekitSfu();
+
+  try {
+    const res = await fetchWithTimeout(
+      `${getBackendHttpBase()}/api/livekit/token`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          roomId: state.roomId,
+          peerId: state.selfPeerId,
+          name: state.selfName,
+        }),
+      },
+      5000
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data.enabled || !data.token || !data.url) return;
+
+    const LK = window.LivekitClient;
+    const lkRoom = new LK.Room({
+      adaptiveStream: true,
+      dynacast: true,
+    });
+    state.livekitRoom = lkRoom;
+
+    lkRoom.on(LK.RoomEvent.TrackSubscribed, async (track, publication, participant) => {
+      const isMicAudio =
+        track.kind === LK.Track.Kind.Audio &&
+        publication.source !== LK.Track.Source.ScreenShareAudio;
+
+      if (isMicAudio) {
+        const audioEl = document.createElement("audio");
+        audioEl.autoplay = true;
+        audioEl.playsInline = true;
+        audioEl.muted = state.deafened;
+        els.remoteAudioPool.appendChild(audioEl);
+        track.attach(audioEl);
+        audioEl.play().catch(() => {
+          els.autoplayOverlay.classList.remove("hidden");
+        });
+        const stream = new MediaStream([track.mediaStreamTrack]);
+        state.lkRemoteAudioEls.set(publication.trackSid, {
+          audioEl,
+          analyser: createAnalyserForStream(stream),
+          speaking: false,
+          peerId: participant.identity,
+        });
+        return;
+      }
+
+      // Movie Video or Movie Audio track from Host SFU broadcast
+      if (!state.lkMovieStream) {
+        state.lkMovieStream = new MediaStream();
+      }
+      if (
+        track.mediaStreamTrack &&
+        !state.lkMovieStream.getTracks().some((t) => t.id === track.mediaStreamTrack.id)
+      ) {
+        state.lkMovieStream.addTrack(track.mediaStreamTrack);
+      }
+      if (track.kind === LK.Track.Kind.Video) {
+        state.lkRemoteVideoPubs.set(publication.trackSid, publication);
+        applyLivekitViewerQualityToPub(publication);
+      }
+
+      const video = els.moviePlayer;
+      if (video.srcObject !== state.lkMovieStream) {
+        runSuppressed(() => {
+          video.removeAttribute("src");
+          video.srcObject = state.lkMovieStream;
+          video.muted = false;
+        });
+        state.hasLoadedSource = true;
+        els.videoSetupOverlay.classList.add("hidden");
+        updateSyncBanner("Connected via LiveKit Cloud SFU");
+      }
+
+      if (video.paused) {
+        try {
+          await video.play();
+        } catch (err) {
+          if (err && err.name === "NotAllowedError") {
+            runSuppressed(() => {
+              video.muted = true;
+            });
+            video.play().catch(() => {});
+            els.unlockPlaybackBtn.textContent = "Tap to Unmute Audio";
+            els.autoplayOverlay.classList.remove("hidden");
+          }
+        }
+      }
+    });
+
+    lkRoom.on(LK.RoomEvent.TrackUnsubscribed, (track, publication) => {
+      const audioEntry = state.lkRemoteAudioEls.get(publication.trackSid);
+      if (audioEntry) {
+        track.detach(audioEntry.audioEl);
+        audioEntry.audioEl.remove();
+        state.lkRemoteAudioEls.delete(publication.trackSid);
+        return;
+      }
+      state.lkRemoteVideoPubs.delete(publication.trackSid);
+      if (state.lkMovieStream && track.mediaStreamTrack) {
+        state.lkMovieStream.removeTrack(track.mediaStreamTrack);
+        if (state.lkMovieStream.getVideoTracks().length === 0 && !isHost()) {
+          state.lkMovieStream = null;
+          resetVideoElement();
+          updateUiForRoomState();
+        }
+      }
+    });
+
+    lkRoom.on(LK.RoomEvent.ActiveSpeakersChanged, (speakers) => {
+      state.lkActiveSpeakerIds = new Set(speakers.map((s) => s.identity));
+      renderVoiceStrip();
+    });
+
+    await lkRoom.connect(data.url, data.token);
+
+    if (state.micEnabled) {
+      await lkRoom.localParticipant.setMicrophoneEnabled(true).catch(() => {});
+    }
+    if (isHost() && state.streamActive && state.localStream) {
+      await publishHostStreamToLivekit(state.localStream);
+    }
+  } catch {
+    // Fall back gracefully to built-in WebRTC P2P / WS voice relay
+  }
+}
+
+async function publishHostStreamToLivekit(mediaStream) {
+  if (!isLivekitActive() || !mediaStream) return;
+  const LK = window.LivekitClient;
+  await unpublishHostStreamFromLivekit();
+
+  const maxBitrate = parseInt(els.streamQualitySelect.value || "2000000", 10);
+  const videoTrack = mediaStream.getVideoTracks()[0];
+  const audioTrack = mediaStream.getAudioTracks()[0];
+
+  try {
+    if (videoTrack) {
+      const vPub = await state.livekitRoom.localParticipant.publishTrack(videoTrack, {
+        name: "movie-video",
+        source: LK.Track.Source.ScreenShare,
+        simulcast: true,
+        videoEncoding: {
+          maxBitrate,
+          maxFramerate: 30,
+        },
+      });
+      state.lkMoviePublications.push(vPub);
+    }
+    if (audioTrack) {
+      const aPub = await state.livekitRoom.localParticipant.publishTrack(audioTrack, {
+        name: "movie-audio",
+        source: LK.Track.Source.ScreenShareAudio,
+      });
+      state.lkMoviePublications.push(aPub);
+    }
+    updateSyncBanner("Live via SFU Cloud — supports 10+ friends smoothly");
+  } catch {
+    showToast("SFU publish failed — falling back to P2P");
+  }
+}
+
+async function unpublishHostStreamFromLivekit() {
+  if (!state.livekitRoom || state.lkMoviePublications.length === 0) {
+    state.lkMoviePublications = [];
+    return;
+  }
+  for (const pub of state.lkMoviePublications) {
+    try {
+      if (pub.track) {
+        await state.livekitRoom.localParticipant.unpublishTrack(pub.track, false);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  state.lkMoviePublications = [];
+}
+
+function applyLivekitViewerQualityToPub(pub) {
+  if (!window.LivekitClient || !pub || typeof pub.setVideoQuality !== "function") return;
+  const LK = window.LivekitClient;
+  const key = els.viewerQualitySelect ? els.viewerQualitySelect.value : "hd";
+  let q = LK.VideoQuality.HIGH;
+  if (key === "sd") q = LK.VideoQuality.MEDIUM;
+  else if (key === "saver") q = LK.VideoQuality.LOW;
+  try {
+    pub.setVideoQuality(q);
+  } catch {
+    // ignore
+  }
+}
+
+function disconnectLivekitSfu() {
+  state.lkMoviePublications = [];
+  state.lkMovieStream = null;
+  state.lkRemoteVideoPubs.clear();
+  state.lkActiveSpeakerIds.clear();
+  for (const entry of state.lkRemoteAudioEls.values()) {
+    entry.audioEl.srcObject = null;
+    entry.audioEl.remove();
+  }
+  state.lkRemoteAudioEls.clear();
+  if (state.livekitRoom) {
+    try {
+      state.livekitRoom.disconnect();
+    } catch {
+      // ignore
+    }
+    state.livekitRoom = null;
   }
 }
 
@@ -712,11 +965,13 @@ function handleServerMessage(msg) {
 
       if (state.mode === "url" && state.videoUrl && !isHost()) {
         loadDirectUrlSource(state.videoUrl, false);
-      } else if (state.mode === "stream" && state.streamActive && !isHost()) {
+      } else if (state.mode === "stream" && state.streamActive && !isHost() && !isLivekitActive()) {
         // Host also sends an offer on peer-joined; wait 3s before requesting to prevent double-offer collision
         setTimeout(() => {
-          if (state.mode === "stream" && state.streamActive && !isHost() && !state.streamPeers.has(state.hostId)) {
-            requestLiveStreamFromHost(false);
+          const existing = state.streamPeers.get(state.hostId);
+          const connected = existing && existing.connectionState === "connected";
+          if (state.mode === "stream" && state.streamActive && !isHost() && !isLivekitActive() && !connected) {
+            requestLiveStreamFromHost(true);
           }
         }, 3000);
       }
@@ -731,8 +986,15 @@ function handleServerMessage(msg) {
       renderFriendsList();
       renderVoiceStrip();
       appendSystemChat(`${peer.name} joined the party`);
+      if (state.activeDmPeerId === peer.peerId) {
+        const note = document.createElement("div");
+        note.className = "chat-msg system";
+        note.textContent = `${peer.name} rejoined the room.`;
+        els.dmMessages.appendChild(note);
+        els.dmMessages.scrollTop = els.dmMessages.scrollHeight;
+      }
       ensureVoiceConnection(peer.peerId);
-      if (isHost() && state.mode === "stream" && state.streamActive && state.localStream) {
+      if (isHost() && state.mode === "stream" && state.streamActive && state.localStream && !isLivekitActive()) {
         sendLiveStreamToPeer(peer.peerId);
       }
       break;
@@ -745,6 +1007,13 @@ function handleServerMessage(msg) {
       renderFriendsList();
       renderVoiceStrip();
       appendSystemChat(`${msg.name} left`);
+      if (state.activeDmPeerId === msg.peerId) {
+        const note = document.createElement("div");
+        note.className = "chat-msg system";
+        note.textContent = `${msg.name} left the room.`;
+        els.dmMessages.appendChild(note);
+        els.dmMessages.scrollTop = els.dmMessages.scrollHeight;
+      }
       break;
     }
 
@@ -1053,9 +1322,13 @@ function renderVoiceStrip() {
     if (peerId === state.selfPeerId) continue;
     if (peer.micEnabled) {
       const rtc = state.voicePeers.get(peerId);
+      let lkSpeaking = state.lkActiveSpeakerIds.has(peerId);
+      for (const lkEntry of state.lkRemoteAudioEls.values()) {
+        if (lkEntry.peerId === peerId && lkEntry.speaking) lkSpeaking = true;
+      }
       activeSpeakers.push({
         name: peer.name,
-        speaking: Boolean(rtc && rtc.speaking),
+        speaking: Boolean((rtc && rtc.speaking) || lkSpeaking),
       });
     }
   }
@@ -1354,6 +1627,7 @@ els.moviePlayer.addEventListener("volumechange", () => {
 // ---------------- WebRTC Voice Mesh (Glare-Free via ReplaceTrack) ----------------
 
 function syncVoiceMeshWithPeers() {
+  if (state.livekitEnabled && window.LivekitClient) return;
   for (const peerId of state.peers.keys()) {
     if (peerId !== state.selfPeerId) {
       ensureVoiceConnection(peerId);
@@ -1362,6 +1636,9 @@ function syncVoiceMeshWithPeers() {
 }
 
 function ensureVoiceConnection(remotePeerId, forceNoOffer = false) {
+  if (state.livekitEnabled && window.LivekitClient && isLivekitActive()) {
+    return null;
+  }
   if (state.voicePeers.has(remotePeerId)) {
     return state.voicePeers.get(remotePeerId);
   }
@@ -1448,6 +1725,7 @@ function ensureVoiceConnection(remotePeerId, forceNoOffer = false) {
 
 async function handleVoiceSignal(fromPeerId, signalType, data) {
   const entry = ensureVoiceConnection(fromPeerId, signalType === "offer");
+  if (!entry) return;
   const pc = entry.pc;
 
   try {
@@ -1646,6 +1924,22 @@ function handleIncomingWsVoicePcm(msg) {
 
 async function toggleMic() {
   ensureAudioContext();
+  if (isLivekitActive()) {
+    const nextEnabled = !state.micEnabled;
+    try {
+      await state.livekitRoom.localParticipant.setMicrophoneEnabled(nextEnabled);
+      state.micEnabled = nextEnabled;
+      els.micToggleBtn.classList.toggle("muted", !nextEnabled);
+      if (!nextEnabled) els.micToggleBtn.classList.remove("speaking");
+      els.micBtnLabel.textContent = nextEnabled ? "Mic On" : "Mic Off";
+      sendWs({ type: "mic-state", enabled: nextEnabled });
+      renderVoiceStrip();
+    } catch {
+      showToast("Mic permission denied or unavailable");
+    }
+    return;
+  }
+
   if (!state.micEnabled) {
     try {
       if (!state.localMicStream) {
@@ -1658,6 +1952,9 @@ async function toggleMic() {
           video: false,
         });
         state.localMicAnalyser = createAnalyserForStream(state.localMicStream);
+      }
+      if (state.audioCtx && state.audioCtx.state === "suspended") {
+        await state.audioCtx.resume().catch(() => {});
       }
       const track = state.localMicStream.getAudioTracks()[0];
       track.enabled = true;
@@ -1696,6 +1993,9 @@ async function toggleMic() {
 function toggleDeafen() {
   state.deafened = !state.deafened;
   for (const entry of state.voicePeers.values()) {
+    entry.audioEl.muted = state.deafened;
+  }
+  for (const entry of state.lkRemoteAudioEls.values()) {
     entry.audioEl.muted = state.deafened;
   }
   els.deafenBtn.textContent = state.deafened ? "Audio Muted" : "Audio On";
@@ -1790,6 +2090,11 @@ function activateHostStream(mediaStream, kind, bannerMsg) {
   updateUiForRoomState();
   updateSyncBanner(bannerMsg);
 
+  if (isLivekitActive()) {
+    publishHostStreamToLivekit(mediaStream);
+    return;
+  }
+
   for (const peerId of state.peers.keys()) {
     if (peerId !== state.selfPeerId) {
       sendLiveStreamToPeer(peerId);
@@ -1798,6 +2103,7 @@ function activateHostStream(mediaStream, kind, bannerMsg) {
 }
 
 function stopLiveStream() {
+  unpublishHostStreamFromLivekit();
   if (state.localStream) {
     state.localStream.getTracks().forEach((t) => t.stop());
     state.localStream = null;
@@ -2311,10 +2617,12 @@ function leaveRoom() {
     closeVoiceConnection(peerId);
   }
   cleanupAllStreamConnections();
+  disconnectLivekitSfu();
   resetVideoElement();
 
   if (state.ws) {
     try {
+      sendWs({ type: "leave" });
       state.ws.close();
     } catch {
       // ignore
@@ -2827,6 +3135,14 @@ async function applyViewerQualitySelection(silent = false) {
     return;
   }
 
+  if (isLivekitActive() && state.lkRemoteVideoPubs.size > 0) {
+    for (const pub of state.lkRemoteVideoPubs.values()) {
+      applyLivekitViewerQualityToPub(pub);
+    }
+    if (!silent) showToast(`SFU stream quality set to ${preset.label}`);
+    return;
+  }
+
   sendWs({
     type: "rtc-signal",
     targetPeerId: state.hostId,
@@ -2859,8 +3175,21 @@ if (els.welcomeStartBtn && els.welcomeDialog) {
   const closeWelcome = () => {
     els.welcomeDialog.close();
     ensureAudioContext();
+    els.autoplayOverlay.classList.add("hidden");
     for (const entry of state.voicePeers.values()) {
       entry.audioEl.play().catch(() => {});
+    }
+    for (const entry of state.lkRemoteAudioEls.values()) {
+      entry.audioEl.play().catch(() => {});
+    }
+    if (state.hasLoadedSource) {
+      runSuppressed(() => {
+        els.moviePlayer.muted = false;
+      });
+      els.moviePlayer.play().catch(() => {});
+      if (state.latestPlayback && state.mode !== "stream") {
+        applyRemotePlayback(state.latestPlayback, "seek");
+      }
     }
   };
   els.welcomeStartBtn.addEventListener("click", closeWelcome);

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
+import json
 import mimetypes
 import os
 import re
@@ -20,6 +24,7 @@ from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconne
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -27,6 +32,7 @@ STATIC_DIR = BASE_DIR / "static"
 ROOM_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{2,40}$")
 ALLOWED_MODES = {"sync", "stream", "url"}
 ALLOWED_EMOJIS = {"😂", "🔥", "😱", "❤️", "👏", "🍿", "😭", "😮"}
+HOST_FAILOVER_GRACE_SECONDS = 15.0
 
 
 def now_ms() -> int:
@@ -81,6 +87,13 @@ class Room:
         }
     )
     peers: dict[str, Peer] = field(default_factory=dict)
+    host_grace_task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+    def cancel_host_grace(self) -> None:
+        """Cancel pending host failover timer when host reconnects or room empties."""
+        if self.host_grace_task and not self.host_grace_task.done():
+            self.host_grace_task.cancel()
+        self.host_grace_task = None
 
     def snapshot(self) -> dict[str, Any]:
         """Return full room state payload for newly joined or resyncing peers."""
@@ -97,17 +110,26 @@ class Room:
         }
 
     async def broadcast(self, payload: dict[str, Any], exclude_peer_id: str | None = None) -> None:
-        """Send JSON payload to all connected peers in the room."""
-        dead_peers: list[str] = []
-        for pid, peer in list(self.peers.items()):
-            if pid == exclude_peer_id:
-                continue
+        """Send JSON payload in parallel with per-peer timeout so slow sockets never stall the room."""
+        targets = [
+            (pid, peer)
+            for pid, peer in list(self.peers.items())
+            if pid != exclude_peer_id
+        ]
+        if not targets:
+            return
+
+        async def _send_one(pid: str, peer: Peer) -> str | None:
             try:
-                await peer.ws.send_json(payload)
+                await asyncio.wait_for(peer.ws.send_json(payload), timeout=2.5)
+                return None
             except Exception:
-                dead_peers.append(pid)
-        for pid in dead_peers:
-            self.peers.pop(pid, None)
+                return pid
+
+        results = await asyncio.gather(*(_send_one(pid, peer) for pid, peer in targets))
+        for dead_pid in results:
+            if dead_pid:
+                self.peers.pop(dead_pid, None)
 
     async def send_to(self, target_peer_id: str, payload: dict[str, Any]) -> bool:
         """Send JSON payload to a specific peer."""
@@ -115,7 +137,7 @@ class Room:
         if not peer:
             return False
         try:
-            await peer.ws.send_json(payload)
+            await asyncio.wait_for(peer.ws.send_json(payload), timeout=2.5)
             return True
         except Exception:
             return False
@@ -210,9 +232,71 @@ def _pick_local_video_dialog() -> str:
         root.destroy()
 
 
+def _b64url(data: bytes) -> str:
+    """Base64url encode without padding per RFC 7515."""
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _get_livekit_config() -> tuple[str, str, str]:
+    """Read optional LiveKit Cloud SFU credentials and normalize WebSocket scheme."""
+    url = os.getenv("LIVEKIT_URL", "").strip().rstrip("/")
+    if url:
+        if url.startswith("https://"):
+            url = "wss://" + url[len("https://") :]
+        elif url.startswith("http://"):
+            url = "ws://" + url[len("http://") :]
+        elif not url.startswith(("wss://", "ws://")):
+            url = "wss://" + url
+    return (
+        url,
+        os.getenv("LIVEKIT_API_KEY", "").strip(),
+        os.getenv("LIVEKIT_API_SECRET", "").strip(),
+    )
+
+
+def _create_livekit_jwt(
+    api_key: str,
+    api_secret: str,
+    room_id: str,
+    peer_id: str,
+    name: str,
+    ttl_seconds: int = 21600,
+) -> str:
+    """Mint an HS256 LiveKit AccessToken JWT without heavy third-party dependencies."""
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "exp": now + ttl_seconds,
+        "iss": api_key,
+        "nbf": now - 10,
+        "sub": peer_id,
+        "name": name,
+        "video": {
+            "room": room_id,
+            "roomJoin": True,
+            "canPublish": True,
+            "canSubscribe": True,
+            "canPublishData": True,
+        },
+    }
+    signing_input = (
+        _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+        + "."
+        + _b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    )
+    sig = hmac.new(api_secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url(sig)}"
+
+
+class LiveKitTokenRequest(BaseModel):
+    roomId: str
+    peerId: str
+    name: str = "Friend"
+
+
 @app.get("/api/server-info")
 async def get_server_info() -> dict[str, Any]:
-    """Return LAN IP and live public URL so invite links work seamlessly."""
+    """Return LAN IP, live public URL, and SFU capability."""
     port = int(os.getenv("PORT", "8000"))
     lan_ip = _get_local_ip()
     public_url = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
@@ -223,13 +307,29 @@ async def get_server_info() -> dict[str, Any]:
                 public_url = public_file.read_text(encoding="utf-8").strip().rstrip("/")
             except OSError:
                 public_url = ""
+    lk_url, lk_key, lk_secret = _get_livekit_config()
     return {
         "lanIp": lan_ip,
         "port": port,
         "lanUrl": f"http://{lan_ip}:{port}" if lan_ip != "127.0.0.1" else "",
         "publicUrl": public_url,
         "localHostPicker": bool(_read_host_key()),
+        "livekitEnabled": bool(lk_url and lk_key and lk_secret),
     }
+
+
+@app.post("/api/livekit/token")
+async def issue_livekit_token(body: LiveKitTokenRequest) -> dict[str, Any]:
+    """Issue a scoped LiveKit SFU room token when LiveKit env vars are configured."""
+    if not ROOM_ID_PATTERN.match(body.roomId):
+        raise HTTPException(status_code=400, detail="Invalid room ID")
+    lk_url, lk_key, lk_secret = _get_livekit_config()
+    if not (lk_url and lk_key and lk_secret):
+        return {"enabled": False}
+    clean_peer = str(body.peerId or uuid.uuid4().hex[:12])[:36]
+    clean_name = _sanitize_name(body.name)
+    token = _create_livekit_jwt(lk_key, lk_secret, body.roomId, clean_peer, clean_name)
+    return {"enabled": True, "url": lk_url, "token": token}
 
 
 @app.post("/api/rooms/{room_id}/pick-host-media")
@@ -311,11 +411,15 @@ async def serve_manifest() -> FileResponse:
 
 @app.get("/sw.js")
 async def serve_service_worker() -> FileResponse:
-    """Serve PWA service worker from root scope so it controls all routes."""
+    """Serve PWA service worker from root scope with no-cache so updates apply immediately."""
     sw_path = STATIC_DIR / "sw.js"
     if not sw_path.exists():
         raise HTTPException(status_code=404, detail="Service worker not found")
-    return FileResponse(sw_path, media_type="application/javascript")
+    return FileResponse(
+        sw_path,
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/icon.svg")
@@ -334,7 +438,7 @@ async def serve_spa(room_id: str | None = None) -> FileResponse:
     index_path = STATIC_DIR / "index.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="Frontend assets not found")
-    return FileResponse(index_path)
+    return FileResponse(index_path, headers={"Cache-Control": "no-cache"})
 
 
 def _sanitize_name(raw_name: Any) -> str:
@@ -591,6 +695,36 @@ async def _handle_message(room: Room, peer: Peer, msg: dict[str, Any]) -> None:
         )
 
 
+async def _promote_next_host(room: Room, departed_host_id: str) -> None:
+    """Promote the oldest remaining peer if the departed host did not reconnect."""
+    if room.host_id != departed_host_id or departed_host_id in room.peers or not room.peers:
+        return
+    next_host = min(room.peers.values(), key=lambda p: p.joined_at)
+    room.host_id = next_host.peer_id
+    room.stream_active = False
+    await room.broadcast(
+        {
+            "type": "host-changed",
+            "hostId": room.host_id,
+            "hostName": next_host.name,
+        }
+    )
+
+
+def _schedule_host_failover(room: Room, departed_host_id: str) -> None:
+    """Hold host role briefly so transient Wi-Fi/4G drops do not kill the stream."""
+    room.cancel_host_grace()
+
+    async def _grace_wait() -> None:
+        try:
+            await asyncio.sleep(HOST_FAILOVER_GRACE_SECONDS)
+            await _promote_next_host(room, departed_host_id)
+        except asyncio.CancelledError:
+            return
+
+    room.host_grace_task = asyncio.create_task(_grace_wait())
+
+
 @app.websocket("/ws/{room_id}")
 async def websocket_room(websocket: WebSocket, room_id: str) -> None:
     """WebSocket lifecycle for joining, syncing, signaling, and leaving a room."""
@@ -601,6 +735,7 @@ async def websocket_room(websocket: WebSocket, room_id: str) -> None:
     await websocket.accept()
     room: Room | None = None
     peer: Peer | None = None
+    explicit_leave = False
 
     try:
         join_msg = await websocket.receive_json()
@@ -615,6 +750,9 @@ async def websocket_room(websocket: WebSocket, room_id: str) -> None:
         if room is None:
             room = Room(room_id=room_id, host_id=peer_id)
             rooms[room_id] = room
+
+        if peer_id == room.host_id:
+            room.cancel_host_grace()
 
         # If a peer reconnects with the same peerId, replace old handle cleanly.
         if peer_id in room.peers:
@@ -647,7 +785,14 @@ async def websocket_room(websocket: WebSocket, room_id: str) -> None:
         while True:
             msg = await websocket.receive_json()
             if isinstance(msg, dict):
-                await _handle_message(room, peer, msg)
+                if msg.get("type") == "leave":
+                    explicit_leave = True
+                    break
+                try:
+                    await _handle_message(room, peer, msg)
+                except Exception:
+                    # Isolate bad payloads so one message never kicks a participant out.
+                    continue
 
     except WebSocketDisconnect:
         pass
@@ -659,6 +804,7 @@ async def websocket_room(websocket: WebSocket, room_id: str) -> None:
             if current is peer:
                 room.peers.pop(peer.peer_id, None)
                 if not room.peers:
+                    room.cancel_host_grace()
                     rooms.pop(room.room_id, None)
                 else:
                     await room.broadcast(
@@ -669,16 +815,10 @@ async def websocket_room(websocket: WebSocket, room_id: str) -> None:
                         }
                     )
                     if room.host_id == peer.peer_id:
-                        next_host = min(room.peers.values(), key=lambda p: p.joined_at)
-                        room.host_id = next_host.peer_id
-                        room.stream_active = False
-                        await room.broadcast(
-                            {
-                                "type": "host-changed",
-                                "hostId": room.host_id,
-                                "hostName": next_host.name,
-                            }
-                        )
+                        if explicit_leave or HOST_FAILOVER_GRACE_SECONDS <= 0:
+                            await _promote_next_host(room, peer.peer_id)
+                        else:
+                            _schedule_host_failover(room, peer.peer_id)
 
 
 def _get_local_ip() -> str:
