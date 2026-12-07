@@ -375,10 +375,20 @@ async function checkRoomPreview(roomId) {
   }
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchIceServers() {
   let servers = [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }];
   try {
-    const res = await fetch(`${getBackendHttpBase()}/api/ice-config`);
+    const res = await fetchWithTimeout(`${getBackendHttpBase()}/api/ice-config`, {}, 3500);
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
@@ -553,7 +563,7 @@ function showWelcomePopup(name, roomId) {
 
 async function fetchServerCapabilities() {
   try {
-    const res = await fetch(`${getBackendHttpBase()}/api/server-info`);
+    const res = await fetchWithTimeout(`${getBackendHttpBase()}/api/server-info`, {}, 3500);
     if (res.ok) {
       const info = await res.json();
       state.localHostPickerAvailable = Boolean(info.localHostPicker);
@@ -573,11 +583,19 @@ function connectWebSocket() {
   }
 
   setConnStatus("connecting", "Connecting...");
+  const wakeHintTimer = setTimeout(() => {
+    if (state.ws && state.ws.readyState === WebSocket.CONNECTING) {
+      setConnStatus("connecting", "Waking server...");
+      showToast("Waking up server (can take 20-30s on free plan)...");
+    }
+  }, 3000);
+
   const wsUrl = `${getBackendWsBase()}/ws/${encodeURIComponent(state.roomId)}`;
   const ws = new WebSocket(wsUrl);
   state.ws = ws;
 
   ws.onopen = () => {
+    clearTimeout(wakeHintTimer);
     setConnStatus("online", "Connected");
     ws.send(
       JSON.stringify({
@@ -695,7 +713,12 @@ function handleServerMessage(msg) {
       if (state.mode === "url" && state.videoUrl && !isHost()) {
         loadDirectUrlSource(state.videoUrl, false);
       } else if (state.mode === "stream" && state.streamActive && !isHost()) {
-        requestLiveStreamFromHost();
+        // Host also sends an offer on peer-joined; wait 3s before requesting to prevent double-offer collision
+        setTimeout(() => {
+          if (state.mode === "stream" && state.streamActive && !isHost() && !state.streamPeers.has(state.hostId)) {
+            requestLiveStreamFromHost(false);
+          }
+        }, 3000);
       }
 
       appendSystemChat(`Joined room "${state.roomId}". ${isHost() ? "You are the Host." : ""}`);
@@ -1848,11 +1871,23 @@ function attachStreamConnectionDiagnostics(pc, remotePeerId, isSender) {
   }, 2000);
 }
 
-async function sendLiveStreamToPeer(remotePeerId) {
+async function sendLiveStreamToPeer(remotePeerId, force = false) {
   if (!state.localStream || !isHost()) return;
+  const existing = state.streamPeers.get(remotePeerId);
+  if (
+    !force &&
+    existing &&
+    existing.connectionState !== "failed" &&
+    existing.connectionState !== "closed" &&
+    Date.now() - (existing._createdAt || 0) < 2500
+  ) {
+    return;
+  }
   closeStreamConnection(remotePeerId);
 
   const pc = new RTCPeerConnection({ iceServers: state.iceServers });
+  pc._createdAt = Date.now();
+  pc._pendingCandidates = [];
   state.streamPeers.set(remotePeerId, pc);
 
   for (const track of state.localStream.getTracks()) {
@@ -1891,21 +1926,21 @@ async function sendLiveStreamToPeer(remotePeerId) {
   }
 }
 
-function requestLiveStreamFromHost() {
+function requestLiveStreamFromHost(force = false) {
   if (!state.hostId || isHost()) return;
   sendWs({
     type: "rtc-signal",
     targetPeerId: state.hostId,
     channel: "stream",
     signalType: "request-stream",
-    data: {},
+    data: { force },
   });
 }
 
 async function handleStreamSignal(fromPeerId, signalType, data) {
   if (signalType === "request-stream") {
     if (isHost() && state.streamActive && state.localStream) {
-      await sendLiveStreamToPeer(fromPeerId);
+      await sendLiveStreamToPeer(fromPeerId, Boolean(data && data.force));
     }
     return;
   }
@@ -2014,6 +2049,12 @@ async function handleStreamSignal(fromPeerId, signalType, data) {
 
   if (signalType === "answer") {
     await pc.setRemoteDescription(new RTCSessionDescription(data));
+    if (Array.isArray(pc._pendingCandidates)) {
+      for (const c of pc._pendingCandidates) {
+        await pc.addIceCandidate(new RTCIceCandidate(c));
+      }
+      pc._pendingCandidates = [];
+    }
   } else if (signalType === "ice-candidate" && data) {
     if (pc.remoteDescription) {
       await pc.addIceCandidate(new RTCIceCandidate(data));
@@ -2475,7 +2516,7 @@ els.changeSourceBtn.addEventListener("click", () => {
 
 els.resyncBtn.addEventListener("click", () => {
   if (state.mode === "stream" && !isHost()) {
-    requestLiveStreamFromHost();
+    requestLiveStreamFromHost(true);
     showToast("Requesting live stream sync...");
     return;
   }
