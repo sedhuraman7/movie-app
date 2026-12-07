@@ -3328,12 +3328,6 @@ if (els.welcomeStartBtn && els.welcomeDialog) {
   });
 }
 
-applyScreenFitMode(localStorage.getItem("cinesync_screen_fit") || "contain");
-setupPwaInstall();
-loadSavedPreferences();
-initQuotaTrackerUi();
-showToast("Welcome to CineSync — Powered by Sedhuraman");
-
 // ---------------- Monthly SFU Quota & Remaining Movies Tracker ----------------
 
 const LIVEKIT_MONTHLY_GB_LIMIT = 50;
@@ -3617,3 +3611,9 @@ function initQuotaTrackerUi() {
     });
   }
 }
+
+applyScreenFitMode(localStorage.getItem("cinesync_screen_fit") || "contain");
+setupPwaInstall();
+loadSavedPreferences();
+initQuotaTrackerUi();
+showToast("Welcome to CineSync — Powered by Sedhuraman");

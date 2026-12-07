@@ -1,4 +1,4 @@
-const CACHE_NAME = "cinesync-shell-v12";
+const CACHE_NAME = "cinesync-shell-v13";
 const SHELL_ASSETS = [
   "/",
   "/static/styles.css",
